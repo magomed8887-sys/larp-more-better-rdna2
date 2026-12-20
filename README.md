@@ -1,14 +1,9 @@
-# larp-more-better — RDNA 2 (RX 6000) & Performance Optimization Fork (`v0.7.0-hotfix2`)
+# larp-more-better-rdna2 (`v0.7.0-hotfix2`)
 
-> **🔥 Форк с фиксами для AMD RDNA 2 (RX 6800 XT), удлинением дальности теней (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + XeSS 2× FG и оптимизированным конфигом (+16.0% нативного FPS / +16.4% 1% Low, -1.53 ГБ VRAM).**
->
-> 📄 **Полный отчёт со всеми изменениями и таблицей замеров FPS:** [RDNA2_OPTIMIZATION_REPORT.md](RDNA2_OPTIMIZATION_REPORT.md)
-> ⚙️ **Готовый пресет и прямой батник-запускатор:** [`presets/rdna2-rx6800xt/`](presets/rdna2-rx6800xt/)
+**EN:** AMD RDNA 2 (RX 6000 / RX 6800 XT) fork with RT/crash fixes, extended CSM shadows (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + Intel XeSS 2× FG, and an optimized preset (**28.69 → 33.28 native FPS, +16.0%**, **~66.6 FPS with XeSS 2×**, **-1.53 GB VRAM**).  
+**RU:** Форк для AMD RDNA 2 (RX 6000 / RX 6800 XT) с фиксами вылетов и RT, удлинёнными тенями CSM (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + XeSS 2× FG и оптимизированным конфигом (**28.69 → 33.28 нативных FPS, +16.0%**, **~66.6 FPS с XeSS 2×**, **-1.53 ГБ VRAM**).
 
-| Режим (RX 6800 XT + i9-9900K, RT GI + RT Refl + FSR 4.1.2 + XeSS 2×) | Нативный FPS | 1% Low | XeSS 2× | VRAM | Прирост |
-|---|---|---|---|---|---|
-| **База (`PS5 Pro`, `2560×1440`, FSR 4 Bal)** | `28.69 FPS` (`34.86 мс`) | `27.33 FPS` | `~57.4 FPS` | `9.84 ГБ` | `—` |
-| **Итог (`1920×1080` 1:1, FSR 4 Ultra Quality `0.77`, чистый GI/SSRO)** | **`33.28 FPS` (`30.05 мс`)** | **`31.81 FPS`** | **`~66.6 FPS`** | **`8.31 ГБ`** | **`+16.0%`** |
+📦 **[Download Release](https://github.com/magomed8887-sys/larp-more-better-rdna2/releases/latest)** | 📄 **[Full Benchmark & Fix Report](RDNA2_OPTIMIZATION_REPORT.md)** | ⚙️ **[Preset & Launcher `.bat`](presets/rdna2-rx6800xt/)**
 
 ---
 
