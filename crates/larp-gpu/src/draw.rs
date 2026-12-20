@@ -5686,9 +5686,9 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
+            // the console's structures, which nothing builds: dropped on AMD (`LARP_RT_DROP_UNBUILT=0` runs it).
+            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                return false;
             }
             STORES.set(stores);
             #[cfg(feature = "diagnostics")]

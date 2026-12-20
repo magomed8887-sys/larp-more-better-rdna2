@@ -320,9 +320,41 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
+    // On AMD RDNA 2/3 (non-RDNA 4), the FidelityFX loader offers FSR 4.x too,
+    // but FSR 4 is made for RDNA 4 (RX 9000); pin FSR 3.1 by default unless
+    // `LARP_FSR_VERSION=4` is explicitly requested.
+    let preferred_major: Option<u32> = match std::env::var("LARP_FSR_VERSION").ok().as_deref().map(str::trim) {
+        Some("4") => Some(4),
+        Some("3") | Some("3.1") => Some(3),
+        _ if library == ffx::Library::Amd
+            && larp_shader::emit::host_is_amd()
+            && !larp_shader::emit::host_is_rdna4() =>
+        {
+            Some(3)
+        }
+        _ => None,
+    };
+    let preferred = preferred_major.and_then(|major| {
+        let prefix = if major >= 4 { "4." } else { "3.1" };
+        let picked = offered
+            .iter()
+            .filter(|(_, ver)| ver.trim().starts_with(prefix))
+            .max_by(|(_, a), (_, b)| {
+                let key = |s: &str| -> Vec<u32> {
+                    s.trim().split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
+                };
+                key(a).cmp(&key(b))
+            });
+        if let Some((id, ver)) = picked {
+            tracing::info!(version = %ver, major, "{name}: pinning FSR upscaler version for host GPU");
+            Some(*id)
+        } else {
+            None
+        }
+    });
     let mut result = ffx::ERROR;
     // FSR 3.1 fallback where the runtime's default pick (e.g. FSR 4) is refused.
-    for pick in ffx::attempts(&offered, None) {
+    for pick in ffx::attempts(&offered, preferred) {
         let mut over = ffx::OverrideVersion {
             header: Header::new(ffx::OVERRIDE_VERSION),
             version_id: pick.unwrap_or(0),

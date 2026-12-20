@@ -96,6 +96,9 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+pub use bitcode::rdna_fmf;
+pub use shader::early_depth_recover;
+
 mod alike;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
@@ -139,9 +142,22 @@ pub use interphigh::{
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use lower::{
     host_float_bits,
-    bvh_fences_enabled, heap_first_lane, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_is_rdna2, host_is_rdna4, host_nvidia,
+    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    set_host_rdna4,
 };
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
+/// discrete): Navi 21/22/23/24 (`0x73A0`-`0x73FF` except RX 7600M XT `0x73F0`, plus `0x7420`-`0x743F`).
+pub fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
+/// discrete): Navi 48 (`0x7550`-`0x755F`) and Navi 44 (`0x7590`-`0x759F`).
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, MAX_FLAT_TABLES_COMPUTE, MAX_FLAT_TABLES_GRAPHICS,
@@ -814,23 +830,29 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 }
 
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host_amd: bool, host_rdna2: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => {
+                host_amd && (host_rdna2 || DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok())
+            }
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host_amd: bool, host_rdna2: bool) -> Option<String> {
         match self {
             NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS
-                    .iter()
-                    .map(|h| format!("{h:016x}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
+                if host_rdna2 {
+                    "all".to_owned()
+                } else {
+                    DEFAULT_NO_LIVE_QUADS
+                        .iter()
+                        .map(|h| format!("{h:016x}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
             }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
@@ -849,7 +871,7 @@ fn no_live_quads() -> &'static NoLiveQuads {
 /// Active `LARP_NO_LIVE_QUADS` selection for this host (used for shader cache keying and logs).
 /// Returns `None` on NVIDIA when unset/default so non-AMD cache keys stay untouched.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(lower::host_is_amd(), lower::host_is_rdna2())
 }
 
 /// [`translate`] with killed pixel lanes leaving immediately at the kill (`without_live_quads`),
@@ -872,7 +894,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
+    let takes = no_live_quads().takes(lower::host_is_amd(), lower::host_is_rdna2(), h)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -2210,7 +2232,7 @@ pub fn mesh_f16_intrinsic_sram_enabled() -> bool {
         parse_opt_active_flag_default(
             &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
             "W6-MESH-F16-INTRINSIC-SRAM",
-            true,
+            !lower::host_is_amd(),
         )
     })
 }

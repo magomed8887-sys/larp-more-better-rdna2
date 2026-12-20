@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -309,6 +311,20 @@ pub const USER_PROMO_DELTAS: u32 = 0x10b;
 /// `RootType::Other` code of the user-data words carrying packed 12-bit `space2` row deltas, two per word.
 pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
 
+/// Recover `ForceEarlyDepthStencil` on clean pixel shaders (no discard, UAV stores,
+/// ROVs, or depth/coverage/stencil exports). Opt-in via `LARP_EARLY_DEPTH_RECOVER=1`
+/// (default off to preserve existing shader cache unless enabled).
+pub fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_EARLY_DEPTH_RECOVER")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -437,6 +453,9 @@ pub(crate) struct Shader {
     /// The spilled BVH builder publishes payload across thread groups.
     /// Its release fences pair with globally coherent UAV declarations.
     pub(super) bvh_fences: bool,
+    /// Every UAV globally coherent (`lower::coherent_views_enabled`, larp #1119):
+    /// compute shaders with group barriers and UAV loads+stores/atomics on AMD WGPs.
+    pub(super) coherent_views: bool,
     /// This module actually uses the SM 6.10 triangle-position query.
     pub(super) triangle_positions_6_10: bool,
     /// A compute shader with this thread-group size.
@@ -543,6 +562,7 @@ impl Shader {
             flags: 0,
             ordered_views: false,
             bvh_fences: false,
+            coherent_views: false,
             triangle_positions_6_10: false,
             threads: None,
             wave_size: None,
@@ -1020,7 +1040,11 @@ impl Shader {
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         // The same property covers reads and writes to a payload UAV.
         // UAV is bit 12 and globally coherent is bit 14 in DXIL.
-        let props0 = if self.bvh_fences && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
+        let props0 = if (self.bvh_fences || self.coherent_views) && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -1045,6 +1069,9 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Decide before lane scalarization so the descriptor index survives on every lane
+        // for RDNA 2 decals/lighting (`nonuniform::for_index`).
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         // On AMD GPUs (`super::lower::heap_first_lane`), in a pixel shader an index without the
         // non-uniform mark is scalarized via WaveReadLaneFirst ahead of clamping so `amdxc64`
         // does not fault past the view heap inside divergent quad code (RDNA 2/3/4).
@@ -1244,6 +1271,7 @@ impl Shader {
                 total_lds_dwords: self.lds_dwords,
             };
             self.m.set_pixel(self.pixel);
+            self.m.set_keep_non_uniform(nonuniform::protect_marks());
             if passes & super::bitcode::opt::LOADS != 0 && super::w4_table_span()
                 && !self.m.lane_pairs
                 && super::by_hash::tune_table::current_tune().and_then(|v| v.load_vec_span) != Some(0)
@@ -1364,7 +1392,24 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if early_depth_recover()
+                && self.pixel
+                && !used.discard
+                && !used.uav_writes
+                && !used.rovs
+                && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+            {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

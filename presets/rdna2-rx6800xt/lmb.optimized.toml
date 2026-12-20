@@ -1,0 +1,141 @@
+# Optimized RDNA 2 (RX 6800 XT) config for larp-more-better v0.7.0-hotfix2
+# Output: 1920x1080 1:1 | FSR 4.1.2 Ultra Quality (0.77 -> 1472x832) | Intel XeSS 2x FG | CSM Extended
+# Copy over lmb.toml and update game_dir / cache_dir in [meta] to your local paths.
+
+[meta]
+schema_version = 1
+profile = "custom"
+console = "series-s"
+game_dir = 'D:\Games\GTA.6.Recomp-InsaneRamZes\Game'
+setup_done = true
+cache_dir = 'D:\Games\GTA.6.Recomp-InsaneRamZes\larp-more-better-v0.6.3-universal'
+shader_replace_version = ""
+cache_epoch = "v070-a"
+last_version = "0.7.0-hotfix2"
+
+[display]
+monitor = "primary"
+resolution = "1920x1080"
+window_mode = "borderless"
+frame_pacing = "manual"
+vsync_before_auto = false
+frame_rate = 0
+vsync = false
+no_tearing = false
+hdr = true
+hdr_auto = true
+hdr_tonemap = "renodrt"
+hdr_peak_nits = 1000
+hdr_paper_white = 150
+background_fps = 30
+stretch = false
+
+[graphics]
+upscaler = "fsr"
+upscaler_mode = "quality"
+rr_mode = "default"
+dlss_preset = "default"
+sharpen_mode = "off"
+frame_generator = "xess"
+frame_generation = "2x"
+streamline = "auto"
+mfg_unlocker = "auto"
+xess_fg = "on"
+reflex = "boost"
+frame_warp = "off"
+frame_warp_with_fg = false
+dlss_nr = false
+rt_ultra = "off"
+rt_gi_ultra = false
+depth_of_field = true
+vignette = true
+heatwave = true
+view_distance = "1.00"
+movies = "intro"
+tree_tessellation_enabled = false
+hair_tile_shadows = false
+rr_rt_blend = "off"
+aniso_16 = true
+weather_fix = true
+ui_half = "default"
+low_memory = "auto"
+prewarm_tier = "full"
+vram_limit = "off"
+shader_replace = "auto"
+stream_budget = 0
+card_budget = 0
+
+[graphics.game]
+alpha_transmission = "medium"
+async_compute_enabled = "default"
+bvh_quality = "default"
+damage_models_enabled = "default"
+decal_quality = "medium"
+decoration_resolution_shift = "default"
+deepsurface_quality = "medium"
+directional_screen_space_shadow_quality = "1"
+directional_shadow_quality = "medium"
+fur_display_quality = "low"
+global_illumination_quality = "medium"
+grass_lod = "0.5"
+hair_gpu_memory_budget = "default"
+hair_simulation_quality = "default"
+lighting_quality = "medium"
+local_shadow_quality = "default"
+map_msaa = "default"
+mirror_quality = "medium"
+particle_quality = "low"
+ped_max_texture_quality = "high"
+ped_prop_max_texture_quality = "default"
+pom_quality = "low"
+reflection_quality = "medium"
+rt_directional_shadows = "default"
+rt_dynamic_shadows = "on"
+rt_local_shadows = "low"
+rt_lod_light_shadows = "default"
+shadow_alpha_shadow_quality = "low"
+shadow_alpha_tinted_shadows = "off"
+shadow_grass_shadows = "low"
+shadow_long_shadows = "off"
+shadow_particle_shadows = "off"
+shadow_soft_shadows = "medium"
+small_cull_threshold = "2"
+ssro_sample_count = "4"
+subsurface_scatter_quality = "low"
+tessellation = "default"
+texture_bias = "auto"
+texture_quality = "high"
+texture_streaming_quality = "default"
+timecycle_quality = "default"
+upscaler_sharpening = "0.4"
+vehicle_hd_count = "default"
+vehicle_max_texture_quality = "high"
+volumetrics_lighting_quality = "default"
+volumetrics_quality = "low"
+volumetrics_raymarch_resolution_unclamped = "default"
+vrs_enabled = "off"
+water_lighting_quality = "medium"
+water_quality = "medium"
+water_reflection_res_x = "256"
+water_reflection_res_y = "128"
+water_simulation_quality = "low"
+water_surface_wave_sim_quality = "low"
+weapon_max_texture_quality = "default"
+
+[overrides]
+LARP_CPU_VARIANT = "x86-64-v3"
+LARP_CSM_EXTEND = "1"
+LARP_ECL_COALESCE = "1"
+LARP_FIX_BOUND_SPLIT_RENDER_RES = "1"
+LARP_FSR_VERSION = "4"
+LARP_HEAP_PASS_CLAIM = "1"
+LARP_HOST_OFFLOCK_PREP = "1"
+LARP_OPT_ACTIVE = "W6-MESH-F16-INTRINSIC-SRAM=0"
+LARP_OPT_RT_LIVE_LEAN = "1"
+LARP_PRECISE_COPY_WAIT = "1"
+LARP_SHADOW_FAST_LOOKUP = "1"
+LARP_SMART_SPLIT = "1"
+LARP_SUBMIT_POST_OFFLOAD = "1"
+LARP_UPSCALER_SCALE = "0.77"
+LARP_WHOLE_ATOMIC = "1"
+LARP_XESS_FG = "2"

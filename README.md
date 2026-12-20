@@ -1,3 +1,17 @@
+# larp-more-better — RDNA 2 (RX 6000) & Performance Optimization Fork (`v0.7.0-hotfix2`)
+
+> **🔥 Форк с фиксами для AMD RDNA 2 (RX 6800 XT), удлинением дальности теней (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + XeSS 2× FG и оптимизированным конфигом (+16.0% нативного FPS / +16.4% 1% Low, -1.53 ГБ VRAM).**
+>
+> 📄 **Полный отчёт со всеми изменениями и таблицей замеров FPS:** [RDNA2_OPTIMIZATION_REPORT.md](RDNA2_OPTIMIZATION_REPORT.md)
+> ⚙️ **Готовый пресет и прямой батник-запускатор:** [`presets/rdna2-rx6800xt/`](presets/rdna2-rx6800xt/)
+
+| Режим (RX 6800 XT + i9-9900K, RT GI + RT Refl + FSR 4.1.2 + XeSS 2×) | Нативный FPS | 1% Low | XeSS 2× | VRAM | Прирост |
+|---|---|---|---|---|---|
+| **База (`PS5 Pro`, `2560×1440`, FSR 4 Bal)** | `28.69 FPS` (`34.86 мс`) | `27.33 FPS` | `~57.4 FPS` | `9.84 ГБ` | `—` |
+| **Итог (`1920×1080` 1:1, FSR 4 Ultra Quality `0.77`, чистый GI/SSRO)** | **`33.28 FPS` (`30.05 мс`)** | **`31.81 FPS`** | **`~66.6 FPS`** | **`8.31 ГБ`** | **`+16.0%`** |
+
+---
+
 # larp-more-better v0.6.3
 
 General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.

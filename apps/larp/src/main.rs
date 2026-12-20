@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod csm;
 mod hair;
 mod heap_events;
 mod hooks;

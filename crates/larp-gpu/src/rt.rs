@@ -2135,6 +2135,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
+    if ready.is_some() && held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         warn_dropped_before_ready();
@@ -2165,11 +2169,114 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
+        static BOUND_HOST_TOTAL: AtomicU64 = AtomicU64::new(0);
+        let total = BOUND_HOST_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total == 100 || total % 5000 == 0 {
+            tracing::info!(
+                bound_host = total,
+                hash,
+                "host ray tracing: TLAS bound to hardware ray-query shader"
+            );
+        }
         return Some((s.gpu, array));
+    }
+    if drops_unbuilt()
+        && let Some(at) = title.filter(|&at| at != 0 && in_structure_memory(at))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, at);
+        return None;
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`]): a top level
+/// the title allocated, built or not. Views outside structure memory still get the empty TLAS.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at < gpu + block.width)
+}
+
+/// Logs once per program when [`drops_unbuilt`] drops a dispatch over an unbuilt TLAS.
+fn dropped_unbuilt(hash: &str, title: u64) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            "host ray tracing: dropped dispatch over unbuilt TLAS in structure memory (LARP_RT_DROP_UNBUILT=0 runs it)"
+        );
+    }
+}
+
+/// Number of frames without RT dispatches before [`held`] can rearm on a world load.
+const HOLD_GAP: u64 = 30;
+/// Minimum BLAS builds/rehydrates during a gap to classify it as a world load.
+const HOLD_WORLD_BUILDS: u64 = 256;
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+fn rearm(now: u64, last: u64, builds: u64) -> bool {
+    last == u64::MAX || (now > last.saturating_add(HOLD_GAP) && builds >= HOLD_WORLD_BUILDS)
+}
+
+/// Holds back RT dispatches for the first `LARP_RT_HOLD_FRAMES` frames (default 60 on AMD,
+/// else 0) on world entry and after loading screens (ported from vodka-rdna / port-gellhorn).
+fn held() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+            || larp_shader::emit::host_is_amd();
+        let asked = std::env::var("LARP_RT_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let n = asked.unwrap_or(if amd { 60 } else { 0 });
+        if n > 0 {
+            tracing::info!(
+                frames = n,
+                amd,
+                "host ray tracing: holding back initial tracing frames on world entry (LARP_RT_HOLD_FRAMES)"
+            );
+        }
+        n
+    });
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_BUILDS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let last_builds = LAST_BUILDS.swap(builds, Ordering::Relaxed);
+    if rearm(now, last, builds.wrapping_sub(last_builds)) {
+        START.store(now, Ordering::Relaxed);
+    }
+    now < START.load(Ordering::Relaxed).saturating_add(frames)
+}
+
+/// Whether RT dispatches over unbuilt TLAS or console BVH walks are dropped on AMD.
+/// Overridden by `LARP_RT_DROP_UNBUILT` or `LARP_DROP_UNBUILT_RT` (`0`/`off`/`1`/`on`).
+fn drops_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+            || larp_shader::emit::host_is_amd();
+        let raw = std::env::var("LARP_RT_DROP_UNBUILT")
+            .ok()
+            .or_else(|| std::env::var("LARP_DROP_UNBUILT_RT").ok());
+        let on = own_compaction_for(raw.as_deref(), amd);
+        tracing::info!(
+            on,
+            amd,
+            "host ray tracing: drop unbuilt TLAS/console-BVH dispatches (LARP_RT_DROP_UNBUILT)"
+        );
+        on
+    })
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -3336,7 +3443,7 @@ fn invalidate_post_slots(posts: &[u64]) {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -3446,9 +3553,14 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drops_unbuilt();
+    if !run {
+        count(hash, P_DROPPED);
+        return false;
+    }
     if !cfg!(feature = "diagnostics") && opt::said_here(opt::SAID_UNBUILT, hash) {
-        return;
+        return true;
     }
     {
         static SAID: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -3471,6 +3583,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    true
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -6665,6 +6778,9 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             k,
             at,
         ));
+        if !job.top && !updating {
+            WORLD_BUILDS.fetch_add(1, Ordering::Relaxed);
+        }
         let counter = match (rehydrate, job.top, updating) {
             (true, ..) => C_REHYDRATES,
             (_, true, _) => C_TOPS,

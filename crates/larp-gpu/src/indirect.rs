@@ -405,6 +405,14 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+/// Validates record stride and returns `stride * records` in bytes.
+pub(crate) fn record_bytes(kind: u32, stride: u32, records: u32) -> Option<u64> {
+    let min = min_stride(kind)?;
+    (stride >= min && stride.is_multiple_of(4))
+        .then(|| u64::from(stride).checked_mul(u64::from(records)))
+        .flatten()
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),

@@ -59,15 +59,45 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+// Ported from skuza-oss/vodka v0.8.1 (originally @frizzynero / Whiskey v0.1.1):
+// fix sun-tile packing in 2f03a2df10503cef (feeds 9991e29feaa26e3e 16x16 sun shadow tiles).
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUN_TILE_PACK").ok().as_deref() != Some("0"))
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] (and [`SUN_TILE_PACK`]) for a program's GFX10 code as stored, on this
+/// host, in the table's order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let sun = SUN_TILE_PACK
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && sun_tile_pack());
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .chain(sun)
+        .filter(|r| r.every_host || super::host_uses_wave32())
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -717,8 +747,20 @@ fn hair_shadows() -> HairShadows {
 }
 
 fn loops_open_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TILED_SHADOWS_OPEN").is_ok_and(|v| v.trim() == "1"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_TILED_SHADOWS_OPEN").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" => Some(true),
+                "0" | "off" | "false" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    // Default ON on AMD hosts (matching vodka-rdna): without it, tiled shadow & hair shadow
+    // programs (which do not use NVIDIA's `TILED_SHADOW_PAIRS`) fall back to the approximate
+    // local-waves form and draw 16x16 stair-step shadow blocks.
+    asked.unwrap_or_else(super::host_is_amd)
 }
 
 pub(super) fn loops_open(c: &Container) -> bool {

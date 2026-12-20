@@ -290,7 +290,30 @@ pub(crate) struct Module {
     pub(crate) lane_pairs: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
+    /// Keep `nonUniformIndex` on heap handles through optimization (`nonuniform::protect_marks`).
+    keep_non_uniform: bool,
+    /// Output signature ids whose backward cone must remain strictly IEEE-exact.
+    strict_outputs: Vec<u32>,
     uniform_solutions: uniform_analysis::UniformityCache,
+}
+
+/// Optional LLVM 3.7 fast-math flags mask (`LARP_RDNA_FMF`, e.g. `0x0c` for `nsz|arcp`
+/// or `0x1f` for `fast`; default `0` = off) applied to non-strict f32 binary ops.
+pub fn rdna_fmf() -> u8 {
+    static FMF: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FMF.get_or_init(|| {
+        std::env::var("LARP_RDNA_FMF")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u8::from_str_radix(hex, 16).ok(),
+                    None => s.parse::<u8>().ok(),
+                }
+            })
+            .unwrap_or(0)
+            & 0x1f
+    })
 }
 
 impl Module {
@@ -807,6 +830,85 @@ impl Module {
     }
     pub fn mark_whole_quad(&mut self, block: usize) {
         self.whole_quad.insert(block);
+    }
+    pub fn set_keep_non_uniform(&mut self, keep: bool) {
+        self.keep_non_uniform = keep;
+    }
+
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    fn f32_const_value(&self, v: V) -> Option<f32> {
+        let V::Const(c) = v else { return None };
+        match self.consts[c as usize].1 {
+            Const::Float(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Backward dataflow cone of strict outputs (`SV_Position`, `SV_Depth*`, clip/cull)
+    /// and NaN/Inf predicates (`isSpecialFloat.*`, `fcmp ord/uno`).
+    fn strict_fp_cone(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
     }
     pub(crate) fn proven_most(&self, v: V) -> Option<u32> {
         self.proven_most_within(v, 12, &Cell::new(PROOF_VISITS))
@@ -1632,6 +1734,13 @@ impl Module {
         }
         w.exit();
 
+        let extra_fmf = rdna_fmf();
+        let strict_fp = if extra_fmf != 0 {
+            self.strict_fp_cone()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1645,8 +1754,21 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b, fmf) => {
-                        if *fmf != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*fmf)]);
+                        let mut eff_fmf = *fmf;
+                        if extra_fmf != 0
+                            && !strict_fp[i as usize]
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            let is_fneg = *op == Bin::Sub && self.f32_const_value(*a) == Some(0.0);
+                            if !is_fneg {
+                                // Keep 1.0 / 0.0 infinity safe when nnan/ninf is requested on SDiv.
+                                let mask = if *op == Bin::SDiv { extra_fmf & 0x0c } else { extra_fmf };
+                                eff_fmf |= mask;
+                            }
+                        }
+                        if eff_fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(eff_fmf)]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }

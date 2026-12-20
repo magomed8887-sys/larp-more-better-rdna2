@@ -149,10 +149,22 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4, or `on`/`1`/`true` -> 2; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| {
+        let raw = std::env::var("LARP_XESS_FG").unwrap_or_default();
+        let t = raw.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "on" | "true" | "1" => 2,
+            _ => t
+                .trim_end_matches('x')
+                .parse()
+                .ok()
+                .filter(|n| (2..=4).contains(n))
+                .unwrap_or(0),
+        }
+    })
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -792,6 +804,79 @@ pub(crate) fn tag(
     r.tagged = true;
     set_enabled(api, r, true);
     Some(list_hold)
+}
+
+/// Copies a downscaled/composited backbuffer into a dedicated HUD-less texture
+/// (never aliasing the swapchain backbuffer with `RES_HUDLESS_COLOR`) and tags it.
+#[must_use]
+pub(crate) fn tag_from_copy(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    src_in_copy_source: &ID3D12Resource,
+    size: [u32; 2],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    static COPY: Mutex<Option<(Arc<ID3D12Resource>, [u32; 2], windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)>> =
+        Mutex::new(None);
+    let hudless = {
+        let mut guard = COPY.lock().unwrap_or_else(|e| e.into_inner());
+        let reuse = guard.as_ref().is_some_and(|(_, s, f)| *s == size && *f == format);
+        if !reuse {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            let ok = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    None,
+                    &mut res,
+                )
+            }
+            .is_ok();
+            let res = ok.then_some(res).flatten()?;
+            *guard = Some((Arc::new(res), size, format));
+        }
+        Arc::clone(&guard.as_ref()?.0)
+    };
+    let barrier = |before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some((*hudless).clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    unsafe {
+        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.CopyResource(&*hudless, src_in_copy_source);
+        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+    }
+    let inputs = tag(list, &hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, size);
+    Some(Box::new((hudless, inputs)))
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.

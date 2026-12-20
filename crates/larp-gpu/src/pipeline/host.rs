@@ -1211,6 +1211,23 @@ impl HostPipeline {
         let cs_canon_on = bank0.s23() || bank0.single_root() || super::cs_canon::cs_canon_root_env_enabled();
         let cs_single_root = bank0.single_root();
         let mut specialized_stages: Vec<Option<Arc<Translated>>> = vec![None; stages.len()];
+        // Ported from skuza-oss/vodka v0.8.1 (#2206, #2436, #2516): the sun-tile depth pass
+        // and 16x16 sun-shadow classifier can misclassify whole 16x16 tiles with promoted
+        // bindings (W11-FLAT-TABLE-ULDC / W11-PROMO-CBV-ULDC). Force unpromoted bindings.
+        if !super::blobs::is_cached_only()
+            && let Some(cs) = compute
+            && matches!(cs.hash.as_str(), "2f03a2df10503cef" | "9991e29feaa26e3e")
+            && let Some(lean) = cs.translated_without_uldc(false, true, true, false)
+        {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    hash = %cs.hash,
+                    "sun-tile guard active: using unpromoted bindings (2f03a2df10503cef / 9991e29feaa26e3e)"
+                );
+            });
+            specialized_stages[0] = Some(lean);
+        }
         fn resolve_stage<'a>(
             stages: &'a [(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
             spec: &'a [Option<Arc<Translated>>],

@@ -4183,6 +4183,32 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is an AMD RX 6000 (RDNA 2) card; see [`set_host_rdna2`].
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is an AMD RDNA 2 card.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an AMD RDNA 2 card ([`set_host_rdna2`]).
+pub fn host_is_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host GPU is an AMD RX 9000 (RDNA 4) card; see [`set_host_rdna4`].
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is an AMD RDNA 4 card.
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an AMD RDNA 4 card ([`set_host_rdna4`]).
+pub fn host_is_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -4209,6 +4235,13 @@ pub(crate) fn bvh_fences_for(value: Option<&str>, is_amd: bool) -> bool {
 /// off by default on NVIDIA/Intel, overrideable via `LARP_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
     bvh_fences_for(std::env::var("LARP_BVH_FENCES").ok().as_deref(), host_is_amd())
+}
+
+/// `LARP_COHERENT_VIEWS` (larp #1119): the UAVs of a compute program that hands data between
+/// its threads over group barriers are globally coherent. The console runs a group on one
+/// CU; an AMD host runs it on a WGP, two CUs with separate vector caches.
+pub fn coherent_views_enabled() -> bool {
+    bvh_fences_for(std::env::var("LARP_COHERENT_VIEWS").ok().as_deref(), host_is_amd())
 }
 
 /// Whether the current thread is lowering a lane-pairs program.
@@ -4261,8 +4294,8 @@ pub fn host_float_bits() -> u32 {
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b111;
     }
-    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let bits = *ASKED.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("LARP_HOST_FLOAT")
             .ok()
             .and_then(|v| {
@@ -4275,9 +4308,11 @@ pub fn host_float_bits() -> u32 {
                     s.parse::<u32>().ok().map(|b| b & 0b111)
                 }
             })
-            .unwrap_or(0b111)
     });
-    resolve_host_float_bits(bits, host_nvidia())
+    match asked {
+        Some(bits) => bits & 0b111,
+        None => resolve_host_float_bits(0b111, host_nvidia()),
+    }
 }
 
 fn user_zero_wanted(stage: HwStage) -> bool {
@@ -5073,6 +5108,13 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         s.bvh_fences = crate::spill::is_spilled(x.native) && bvh_fences_enabled();
+        if matches!(x.native.stage, HwStage::Cs) && coherent_views_enabled() {
+            let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+            s.coherent_views = insts().any(|i| i.name() == "s_barrier")
+                && insts().any(|i| memory(i) && i.name().contains("load"))
+                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -5329,12 +5371,9 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
-            } else if host_is_amd() && (s.lds_dwords == 0 || !x.native.wave64) {
-                // On AMD RDNA (2/3/4), omitting `WaveSize` lets `amdxc64` default
-                // wave-size-independent compute shaders to Wave64 (`VOPD=0`, half VGPR
-                // occupancy). Requesting `WaveSize(32)` unlocks dual-issue `v_dual_*` and
-                // doubles VGPR occupancy when the shader uses no LDS or was already Wave32
-                // on console (`R10 fd58300`).
+            } else if host_is_amd() && !x.native.wave64 {
+                // Only force `WaveSize(32)` on AMD when the console shader itself was Wave32;
+                // forcing Wave32 on no-LDS console Wave64 compute shaders breaks tiled shadows/GI on RDNA 2.
                 s.wave_size = Some(32);
             }
         }

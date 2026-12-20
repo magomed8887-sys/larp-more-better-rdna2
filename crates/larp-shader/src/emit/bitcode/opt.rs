@@ -41,6 +41,7 @@ use crate::det::{HashMap, HashSet};
 use super::pass::{PassConfig, Pipeline};
 use super::uniform_analysis::{Level, Scope, UniformAnalysis};
 
+mod amd_branches;
 mod bounded_loops;
 mod cbv_remat;
 mod finite_legacy_mul;
@@ -153,6 +154,10 @@ pub(crate) struct Usage {
     pub native_16bit: bool,
     /// Any reachable raw or structured buffer access or handle annotation.
     pub raw_buffers: bool,
+    /// A `dx.op.discard` call.
+    pub discard: bool,
+    /// A UAV store, atomic, or counter update.
+    pub uav_writes: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -630,6 +635,11 @@ impl Module {
     pub(crate) fn run_passes(&mut self, cfg: &PassConfig, ctx: &OptContext) {
         let passes = cfg.passes;
         let mut p = Pipeline::start(&cfg.instrument, self);
+        let amd_branches = amd_branches::AmdBranches::for_shader(
+            crate::emit::host_is_amd(),
+            crate::emit::by_hash::current_hash(),
+        );
+        let mut ped_search = amd_branches == amd_branches::AmdBranches::Skinning && passes & FACTS != 0;
         self.allow_byte_loop = self.exact_mesh_counts && !self.lane_pairs && cfg.byte_loop;
         self.cliff_cap = if cfg.cliff && !ctx.is_mesh && !self.lane_pairs {
             cfg.latency_gprs.and_then(|regs| pressure::cliff_cap(regs, ctx))
@@ -650,6 +660,10 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge(passes, &mut tree));
+                if ped_search && p.run(self, "fold_ped_search", Self::fold_ped_search) {
+                    ped_search = false;
+                    branched = true;
+                }
                 if passes & FOLD != 0 {
                     changed |= p.run(self, "retype_float_phis", Self::retype_float_phis);
                     changed |= p.run(self, "simplify_select_trees", Self::simplify_select_trees);
@@ -660,6 +674,9 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     branched |= p.run(self, "prune", Self::prune);
+                    if amd_branches == amd_branches::AmdBranches::Plain {
+                        branched |= p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+                    }
                     if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
@@ -822,6 +839,9 @@ impl Module {
             {
                 p.run(self, "simplify_cfg", Self::simplify_cfg);
             }
+            if amd_branches == amd_branches::AmdBranches::Plain && passes & FOLD != 0 {
+                p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+            }
             p.run(self, "drop_dead", Self::drop_dead);
         }
         if passes & (DEAD | BARRIERS) != 0 {
@@ -861,6 +881,14 @@ impl Module {
             }
         }
         if cleanup & DEAD != 0 {
+            if cleanup & FOLD != 0
+                && amd_branches::AmdBranches::for_shader(
+                    crate::emit::host_is_amd(),
+                    crate::emit::by_hash::current_hash(),
+                ) == amd_branches::AmdBranches::Plain
+            {
+                self.branch_on_plain_conditions();
+            }
             self.drop_dead();
         }
         self.verify_after("cleanup");
@@ -6434,7 +6462,8 @@ impl Module {
                             if let Some(&idx) = args.get(1)
                                 && is_u(idx, &local_uni)
                             {
-                                if !keep_nu[id as usize]
+                                if !self.keep_non_uniform
+                                    && !keep_nu[id as usize]
                                     && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 1)))
                                 {
                                     clear_nu.push(id as usize);
@@ -9601,6 +9630,8 @@ impl Module {
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 if name.starts_with("wave") || name.starts_with("quad") {
                     u.wave_ops = true;
+                } else if name == "discard" {
+                    u.discard = true;
                 } else if name == "createHandleFromHeap" {
                     match args.get(2).and_then(|&s| self.int_k(s)) {
                         Some((_, 0)) => u.heap_views = true,
@@ -9611,10 +9642,21 @@ impl Module {
                         u.rovs |= kind & 0x2000 != 0;
                         u.raw_buffers |= matches!(kind & 0xF, 11 | 12);
                     }
+                } else if name.starts_with("rawBufferStore") {
+                    u.raw_buffers = true;
+                    u.uav_writes = true;
                 } else if name.starts_with("rawBuffer") {
                     u.raw_buffers = true;
-                } else if name.starts_with("atomic") && name.ends_with(".i64") {
-                    u.atomic64 = true;
+                } else if name.starts_with("bufferStore")
+                    || name.starts_with("textureStore")
+                    || name == "bufferUpdateCounter"
+                {
+                    u.uav_writes = true;
+                } else if name.starts_with("atomic") {
+                    u.uav_writes = true;
+                    if name.ends_with(".i64") {
+                        u.atomic64 = true;
+                    }
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,

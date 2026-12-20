@@ -191,9 +191,11 @@ fn host_profile() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
             u8::from(larp_shader::emit::host_nvidia()),
             u8::from(larp_shader::emit::host_is_amd()),
+            u8::from(larp_shader::emit::host_is_rdna2()),
             u8::from(larp_shader::emit::host_native_16bit()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
@@ -222,6 +224,13 @@ fn host_profile() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::w14_mesh_workgroup_fold_v2_enabled()),
             u8::from(larp_shader::emit::w14_finite_legacy_mul_enabled()),
         ]);
+        if larp_shader::emit::early_depth_recover() {
+            hash.update(b"rdna-early-depth-v1");
+        }
+        let fmf = larp_shader::emit::rdna_fmf();
+        if fmf != 0 {
+            hash.update(&[b'f', b'm', b'f', fmf]);
+        }
         *hash.finalize().as_bytes()
     })
 }
