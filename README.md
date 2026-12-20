@@ -1,7 +1,7 @@
 # larp-more-better-rdna2 (`v0.7.0-hotfix2`)
 
-**EN:** AMD RDNA 2 (RX 6000 / RX 6800 XT) fork with RT/crash fixes, extended CSM shadows (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + Intel XeSS 2× FG, and an optimized preset (**28.69 → 33.28 native FPS, +16.0%**, **~66.6 FPS with XeSS 2×**, **-1.53 GB VRAM**).  
-**RU:** Форк для AMD RDNA 2 (RX 6000 / RX 6800 XT) с фиксами вылетов и RT, удлинёнными тенями CSM (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + XeSS 2× FG и оптимизированным конфигом (**28.69 → 33.28 нативных FPS, +16.0%**, **~66.6 FPS с XeSS 2×**, **-1.53 ГБ VRAM**).
+**EN:** AMD RDNA 2 (RX 6000 / RX 6800 XT) fork with RT/crash fixes, foliage sky-outline fix (`LARP_KILLS_GO_ON`, `#3535` / `#3027`), extended CSM shadows (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + Intel XeSS 2× FG, and an optimized preset (**28.69 → 32.3–33.3 native FPS, +13–16%**, **~65–66 FPS with XeSS 2×**, **-1.53 GB VRAM**).  
+**RU:** Форк для AMD RDNA 2 (RX 6000 / RX 6800 XT) с фиксами вылетов и RT, фиксом ступенчатых контуров над листвой (`LARP_KILLS_GO_ON`, `#3535` / `#3027`), удлинёнными тенями CSM (`LARP_CSM_EXTEND=1`), FSR 4.1.2 + XeSS 2× FG и оптимизированным конфигом (**28.69 → 32.3–33.3 нативных FPS, +13–16%**, **~65–66 FPS с XeSS 2×**, **-1.53 ГБ VRAM**).
 
 📦 **[Download Release](https://github.com/magomed8887-sys/larp-more-better-rdna2/releases/latest)** | 📄 **[Full Benchmark & Fix Report](RDNA2_OPTIMIZATION_REPORT.md)** | ⚙️ **[Preset & Launcher `.bat`](presets/rdna2-rx6800xt/)**
 

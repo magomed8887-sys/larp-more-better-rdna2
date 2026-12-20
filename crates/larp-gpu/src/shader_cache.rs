@@ -207,6 +207,12 @@ fn host_profile() -> &'static [u8; 32] {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
+        // Active `LARP_KILLS_GO_ON` selection for AMD (fixes #3027 foliage outlines).
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            hash.update(b"LARP_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         hash.update(&[u8::from(larp_shader::emit::sink_lca())]);

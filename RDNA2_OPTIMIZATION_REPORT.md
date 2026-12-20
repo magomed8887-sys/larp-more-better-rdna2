@@ -27,8 +27,10 @@
 
 ## 🛠️ Что исправлено в исходном коде
 
-### 1. Исправление вылетов и трассировки лучей (RT) на AMD RDNA 2 (RX 6000)
+### 1. Исправление вылетов, трассировки лучей (RT) и контуров листвы на AMD RDNA 2 (RX 6000)
+- **Детект RDNA 2/RDNA 4 и AMD RT-режим в хосте (`crates/larp-gpu/src/host.rs`):** передача `set_host_rdna2` / `set_host_rdna4` по PCI Device ID и включение AMD-ветки `set_host_rt`.
 - **Неунифицированные индексы дескрипторов и ветвления на AMD (`crates/larp-shader/src/emit/bitcode/opt/amd_branches.rs`, `crates/larp-shader/src/emit/shader/nonuniform.rs`):** устранены сбои компилятора драйвера `amdxc64.dll` и зависания/вылеты (`0x887A0006`) на RDNA 2 при входе в игровой мир.
+- **Фикс ступенчатых тёмных контуров в небе над деревьями/листвой (`LARP_KILLS_GO_ON`, порт PR `#3535` / issue `#3027`, `crates/larp-shader/src/emit/lower.rs`, `emit/mod.rs`, `shader_cache.rs`, `host.rs`):** при `LARP_NO_LIVE_QUADS` убитые пиксели выходили сразу на `kill`, из-за чего у соседних пикселей в 2×2-кваде ломались производные `ddx`/`ddy` (mip LOD) на краях альфа-тестовой листвы. Теперь пиксели продолжают выполнение до экспорта (без `isHelperLane`/`QuadRead`, чтобы не вызывать `0x887A0006` на AMD), за исключением 5 известных небезопасных шейдеров (`AMD_UNSAFE_KILLS_GO_ON`: `35dff73759428365`, `43fc2af1f70920f1`, `59b1ba494f18c894`, `b37565055f2f7d3b`, `c10e7d95d8266d2a`). Влияние на FPS минимальное (`32.2–33.0` нативных FPS, ~`64.5–65.9` с XeSS 2×); при необходимости отключается через `LARP_KILLS_GO_ON=0`.
 - **Исправление 16×16 квадратных артефактов солнечных теней и RT (`crates/larp-gpu/src/rt.rs`, `crates/larp-gpu/src/draw.rs`, `crates/larp-shader/src/emit/by_hash.rs`, `lower.rs`, `shader.rs`):** корректная обработка RT-проходов, отбрасывание несобранных консольных BVH-проходов на AMD (`LARP_RT_DROP_UNBUILT`), обход бага `W6-MESH-F16-INTRINSIC-SRAM=0` (убирает чёрные машины/объекты на RDNA 2).
 - **Разблокировка FSR 4.1.2 и Intel XeSS 2× Frame Generation на AMD (`crates/larp-gpu/src/fsr.rs`, `crates/larp-gpu/src/xefg.rs`):** стабильная связка `LARP_FSR_VERSION=4` + `LARP_XESS_FG=2` на RX 6800 XT.
 

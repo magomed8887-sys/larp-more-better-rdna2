@@ -2859,7 +2859,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::sites::set_host_rt(
             queries,
             crate::shader_replace::triangle_positions(),
-            native && vendor_id == Some(0x8086),
+            native && matches!(vendor_id, Some(0x8086) | Some(AMD_VENDOR_ID)),
         );
         // NVIDIA graphics stages add `USER_ZERO` to user-data rows to avoid stale root constants (#2811).
         larp_shader::emit::set_host_nvidia(vendor_id == Some(0x10de));
@@ -2873,17 +2873,47 @@ fn create() -> windows::core::Result<Host> {
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
+        let device_id = adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1().ok() })
+            .map(|d| d.DeviceId);
+        let is_rdna2 = is_amd && device_id.is_some_and(larp_shader::emit::rdna2_device);
+        let is_rdna4 = is_amd && device_id.is_some_and(larp_shader::emit::rdna4_device);
+        larp_shader::emit::set_host_rdna2(is_rdna2);
+        larp_shader::emit::set_host_rdna4(is_rdna4);
         if is_amd {
             tracing::info!(
+                rdna2 = is_rdna2,
+                rdna4 = is_rdna4,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                coherent_views = larp_shader::emit::coherent_views_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
-                "host device: AMD GPU workarounds active (LARP_BVH_FENCES, LARP_HEAP_FIRST_LANE)"
+                "host device: AMD GPU workarounds active (LARP_BVH_FENCES, LARP_COHERENT_VIEWS, LARP_HEAP_FIRST_LANE)"
             );
         }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs = %programs,
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_key() {
+            tracing::info!(
+                programs = %programs,
+                "shader translation: of those, every pixel goes on past the kill until export (LARP_KILLS_GO_ON; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_elsewhere() {
+            tracing::warn!(
+                programs = %programs,
+                "LARP_KILLS_GO_ON: not applied: it is for AMD cards only"
+            );
+        }
+        let kgo_unread = larp_shader::emit::kills_go_on_unread();
+        if !kgo_unread.is_empty() {
+            tracing::warn!(
+                ?kgo_unread,
+                "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0)"
             );
         }
         let copy_enhanced_barrier = copy_enhanced_barrier_for_vendor(

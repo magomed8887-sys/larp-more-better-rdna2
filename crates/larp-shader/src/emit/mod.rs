@@ -874,6 +874,138 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(lower::host_is_amd(), lower::host_is_rdna2())
 }
 
+/// [from larp #3535 + vodka-rdna] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`]
+/// takes on AMD, those translated with every lane going on past the kill until export
+/// ([`lower::with_kills_going_on`]) so live pixels keep their 2x2 quad partners and texture
+/// derivatives (fixing stair-stepped outlines above foliage, #3027).
+///
+/// Unset / default on AMD (including RDNA 2): enabled for all `no_live_quads` pixel programs
+/// except [`AMD_UNSAFE_KILLS_GO_ON`] (5 shaders known to cause `0x887A0006` device removals on
+/// Windows `amdxc64.dll`) and any learned recovery hashes. `LARP_KILLS_GO_ON=0` turns it off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillsGoOn {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
+/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`).
+/// Sorted for `binary_search`.
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (KillsGoOn::ByHost, Vec::new());
+    }
+    if KILLS_GO_ON_NONE.contains(&word.as_str()) {
+        return (KillsGoOn::None, Vec::new());
+    }
+    if KILLS_GO_ON_ALL.contains(&word.as_str()) {
+        return (KillsGoOn::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if KILLS_GO_ON_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        KillsGoOn::All
+    } else if named.is_empty() || !unread.is_empty() {
+        KillsGoOn::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        KillsGoOn::Named(named)
+    };
+    (asked, unread)
+}
+
+impl KillsGoOn {
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        if !host_amd {
+            return false;
+        }
+        match self {
+            KillsGoOn::ByHost => AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
+            KillsGoOn::None => false,
+            KillsGoOn::All => true,
+            KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, host_amd: bool) -> Option<String> {
+        if !host_amd {
+            return None;
+        }
+        match self {
+            KillsGoOn::ByHost => {
+                let but: Vec<String> = AMD_UNSAFE_KILLS_GO_ON.iter().map(|h| format!("{h:016x}")).collect();
+                Some(format!("all-but:{}", but.join(",")))
+            }
+            KillsGoOn::None => None,
+            KillsGoOn::All => Some("all".to_owned()),
+            KillsGoOn::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn kills_go_on_read() -> &'static (KillsGoOn, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+fn kills_go_on() -> &'static KillsGoOn {
+    &kills_go_on_read().0
+}
+
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+/// Active `LARP_KILLS_GO_ON` selection for this host (cache key and startup log).
+/// Returns `None` on non-AMD hosts, when `LARP_NO_LIVE_QUADS` is off, or when `LARP_KILLS_GO_ON=0`.
+pub fn kills_go_on_key() -> Option<String> {
+    if !lower::host_is_amd() || no_live_quads_key().is_none() {
+        return None;
+    }
+    kills_go_on().key(true)
+}
+
+/// Non-empty `LARP_KILLS_GO_ON` explicitly set on a non-AMD host (for startup warning).
+pub fn kills_go_on_elsewhere() -> Option<String> {
+    if lower::host_is_amd() {
+        return None;
+    }
+    match kills_go_on() {
+        KillsGoOn::ByHost | KillsGoOn::None => None,
+        other => other.key(true),
+    }
+}
+
 /// [`translate`] with killed pixel lanes leaving immediately at the kill (`without_live_quads`),
 /// regardless of `LARP_NO_LIVE_QUADS` (for tools and unit tests).
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -886,7 +1018,8 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
+/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), unless `LARP_KILLS_GO_ON` translates it
+/// with every lane going on past the kill until export ([`lower::with_kills_going_on`]).
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -894,9 +1027,18 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), lower::host_is_rdna2(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h));
+    let learned = *no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h);
+    let takes = no_live_quads().takes(lower::host_is_amd(), lower::host_is_rdna2(), h) || learned;
     if takes && !structure::live_quad_sources(p).is_empty() {
+        if !learned && kills_go_on().takes(lower::host_is_amd(), h) {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
