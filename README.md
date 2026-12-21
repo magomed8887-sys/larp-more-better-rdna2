@@ -1,3 +1,12 @@
+# larp-more-better-rdna2 (`0.8.0-rdna2`)
+
+**EN:** AMD RDNA 2 (RX 6000) build based on upstream `v0.8.0` with all fixes baked in natively (no env hacks required): RDNA 2 world-entry crash fix (`LARP_NO_LIVE_QUADS=all`), foliage sky-outline fix (`LARP_KILLS_GO_ON=all-but:5` + `amd_branches`/`nonuniform` passes), extended CSM shadow splits (`15 / 38 / 85 / 158 m`), and RT buffer retention (`LARP_RT_HOLD_FRAMES=60`). Includes FSR 4.1.2 + Intel XeSS 3.0.2 FG.  
+**RU:** Сборка для AMD RDNA 2 (RX 6000) на базе `v0.8.0` со всеми фиксами нативно в движке (без костылей через переменные среды): фикс вылета при входе в мир (`LARP_NO_LIVE_QUADS=all`), фикс контуров листвы (`LARP_KILLS_GO_ON=all-but:5` + проходы `amd_branches`/`nonuniform`), расширенные каскады теней CSM (`15 / 38 / 85 / 158 м`) и удержание RT-буферов (`LARP_RT_HOLD_FRAMES=60`). В комплекте FSR 4.1.2 + Intel XeSS 3.0.2 FG.
+
+📦 **[Download 0.8.0-rdna2](https://github.com/magomed8887-sys/larp-more-better-rdna2/releases/latest)**
+
+---
+
 # larp-more-better v0.8.0
 
 General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.

@@ -3456,8 +3456,53 @@ fn invalidate_post_slots(posts: &[u64]) {
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
+const DEFAULT_AMD_RT_HOLD_FRAMES: u64 = 60;
+
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+fn hold_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+            || larp_shader::emit::host_is_amd();
+        let default = if amd { DEFAULT_AMD_RT_HOLD_FRAMES } else { 0 };
+        let frames = std::env::var("LARP_RT_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default);
+        if frames > 0 {
+            tracing::info!(
+                frames,
+                amd,
+                "host ray tracing: holding back initial tracing frames on world entry (LARP_RT_HOLD_FRAMES)"
+            );
+        }
+        frames
+    })
+}
+
+fn held() -> bool {
+    let frames = hold_frames();
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_BUILDS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::queue::presented();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let last = LAST_FRAME.swap(now, Ordering::Relaxed);
+    let last_builds = LAST_BUILDS.swap(builds, Ordering::Relaxed);
+    let rearm = last == u64::MAX
+        || (now > last && now - last > 30 && builds.wrapping_sub(last_builds) > 0);
+    if rearm {
+        START.store(now, Ordering::Relaxed);
+    }
+    now < START.load(Ordering::Relaxed).saturating_add(frames)
+}
+
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -7064,6 +7109,9 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             k,
             at,
         ));
+        if !job.top && !updating {
+            WORLD_BUILDS.fetch_add(1, Ordering::Relaxed);
+        }
         let counter = match (rehydrate, job.top, updating) {
             (true, ..) => C_REHYDRATES,
             (_, true, _) => C_TOPS,

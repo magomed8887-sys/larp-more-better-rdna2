@@ -46,6 +46,7 @@ pub use blackwell_reg::{
 use super::pass::{PassConfig, Pipeline};
 use super::uniform_analysis::{Level, Scope, UniformAnalysis};
 
+mod amd_branches;
 mod blackwell_reg;
 mod bounded_loops;
 mod cbv_remat;
@@ -692,6 +693,11 @@ impl Module {
         let plan = hot4k::plan(crate::emit::by_hash::current_hash());
         let passes = cfg.passes;
         let mut p = Pipeline::start(&cfg.instrument, self);
+        let amd_branches = amd_branches::AmdBranches::for_shader(
+            crate::emit::host_is_amd(),
+            crate::emit::by_hash::current_hash(),
+        );
+        let mut ped_search = amd_branches == amd_branches::AmdBranches::Skinning && passes & FACTS != 0;
         self.allow_byte_loop = self.exact_mesh_counts && !self.lane_pairs && cfg.byte_loop;
         self.cliff_cap = if cfg.cliff && !ctx.is_mesh && !self.lane_pairs {
             cfg.latency_gprs.and_then(|regs| pressure::cliff_cap(regs, ctx))
@@ -712,6 +718,10 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge(passes, &mut tree));
+                if ped_search && p.run(self, "fold_ped_search", Self::fold_ped_search) {
+                    ped_search = false;
+                    branched = true;
+                }
                 if passes & WIDE != 0 && crate::emit::abi_wide_loads_enabled() {
                     changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
                 }
@@ -728,6 +738,9 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     branched |= p.run(self, "prune", Self::prune);
+                    if amd_branches == amd_branches::AmdBranches::Plain {
+                        branched |= p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+                    }
                     if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
@@ -1001,6 +1014,9 @@ impl Module {
             if crate::emit::wavec_opt_enabled() {
                 p.run(self, "dedup_discards", Self::dedup_discards);
             }
+            if amd_branches == amd_branches::AmdBranches::Plain && passes & FOLD != 0 {
+                p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+            }
             p.run(self, "drop_dead", Self::drop_dead);
         }
         if passes & (DEAD | BARRIERS) != 0 {
@@ -1136,6 +1152,14 @@ impl Module {
             }
         }
         if cleanup & DEAD != 0 {
+            if cleanup & FOLD != 0
+                && amd_branches::AmdBranches::for_shader(
+                    crate::emit::host_is_amd(),
+                    crate::emit::by_hash::current_hash(),
+                ) == amd_branches::AmdBranches::Plain
+            {
+                self.branch_on_plain_conditions();
+            }
             self.drop_dead();
         }
         self.verify_after("cleanup");
@@ -6891,7 +6915,8 @@ impl Module {
                             if let Some(&idx) = args.get(1)
                                 && is_u(idx, &local_uni)
                             {
-                                if !keep_nu[id as usize]
+                                if !self.keep_non_uniform
+                                    && !keep_nu[id as usize]
                                     && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 1)))
                                 {
                                     clear_nu.push(id as usize);

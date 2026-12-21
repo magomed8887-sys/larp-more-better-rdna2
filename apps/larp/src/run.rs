@@ -575,6 +575,7 @@ pub fn run(
         // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
         crate::hair::install(image.base(), size);
+        crate::csm::install(image.base(), size);
         if known {
             // SAFETY: mapped known image, before any title thread runs.
             unsafe { install_spin_and_recomp(&hash, image.base(), size) };

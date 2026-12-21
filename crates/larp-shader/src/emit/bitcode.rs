@@ -309,6 +309,8 @@ pub(crate) struct Module {
     pub(crate) lane_pairs: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
+    /// Keep `nonUniformIndex` on heap handles through optimization (`nonuniform::protect_marks`).
+    keep_non_uniform: bool,
     uniform_solutions: uniform_analysis::UniformityCache,
     /// LLVM 3.7 fast-math bitmask (`0` = off, `fmf::SAFE`, or `fmf::FAST`) emitted on
     /// non-strict f32 arithmetic in [`Self::write`].
@@ -952,6 +954,9 @@ impl Module {
     }
     pub fn mark_whole_quad(&mut self, block: usize) {
         self.whole_quad.insert(block);
+    }
+    pub fn set_keep_non_uniform(&mut self, keep: bool) {
+        self.keep_non_uniform = keep;
     }
     pub(crate) fn proven_most(&self, v: V) -> Option<u32> {
         self.proven_most_within(v, 12, &Cell::new(PROOF_VISITS))
