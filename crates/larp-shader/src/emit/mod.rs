@@ -158,9 +158,21 @@ pub use interphigh::{
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use lower::{
     host_float_bits,
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_is_rdna2, host_is_rdna4, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
+    set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
+/// discrete): Navi 21/22/23/24 (`0x73A0`-`0x73FF` except RX 7600M XT `0x73F0`, plus `0x7420`-`0x743F`).
+pub fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
+/// discrete): Navi 48 (`0x7550`-`0x755F`) and Navi 44 (`0x7590`-`0x759F`).
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
+}
 pub use rect::{
     PsRectInfo, RECT_MS_GROUP_RECTS, RECT_MS_MAX_GROUPS_X, RectTransform, inspect_ps_for_rect,
     rect_list_gs, vs_dxil_zero_gs_eligible,
@@ -1149,12 +1161,14 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 }
 
 /// Pixel programs translated with killed lanes leaving at the kill (`without_live_quads`)
-/// on AMD GPUs when `LARP_NO_LIVE_QUADS` is unset or `default`: these three shaders trigger
-/// world-entry `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) on AMD RDNA drivers when killed lanes
-/// stay live in the quad (kept sorted for binary search).
-const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [
+/// on AMD GPUs when `LARP_NO_LIVE_QUADS` is unset or `default`: these five shaders trigger
+/// `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) on AMD Windows drivers (`amdxc64.dll`) unless
+/// killed lanes exit immediately (kept sorted for binary search).
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
 
@@ -1228,23 +1242,29 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 }
 
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host_amd: bool, host_rdna2: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => {
+                host_amd && (host_rdna2 || DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok())
+            }
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host_amd: bool, host_rdna2: bool) -> Option<String> {
         match self {
             NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS
-                    .iter()
-                    .map(|h| format!("{h:016x}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
+                if host_rdna2 {
+                    "all".to_owned()
+                } else {
+                    DEFAULT_NO_LIVE_QUADS
+                        .iter()
+                        .map(|h| format!("{h:016x}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
             }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
@@ -1263,7 +1283,129 @@ fn no_live_quads() -> &'static NoLiveQuads {
 /// Active `LARP_NO_LIVE_QUADS` selection for this host (used for shader cache keying and logs).
 /// Returns `None` on NVIDIA when unset/default so non-AMD cache keys stay untouched.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(lower::host_is_amd(), lower::host_is_rdna2())
+}
+
+/// [from larp #3535] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes on AMD,
+/// those translated with every lane going on past the kill until export (`with_kills_going_on`)
+/// so live pixels keep their 2x2 quad partners and texture derivatives (fixing #3027 foliage
+/// outlines). Enabled natively on AMD (including RDNA 2) for all programs except
+/// [`AMD_UNSAFE_KILLS_GO_ON`] (5 shaders known to cause `0x887A0006` on Windows `amdxc64.dll`).
+/// `LARP_KILLS_GO_ON=0` turns it off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillsGoOn {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (KillsGoOn::ByHost, Vec::new());
+    }
+    if KILLS_GO_ON_NONE.contains(&word.as_str()) {
+        return (KillsGoOn::None, Vec::new());
+    }
+    if KILLS_GO_ON_ALL.contains(&word.as_str()) {
+        return (KillsGoOn::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if KILLS_GO_ON_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        KillsGoOn::All
+    } else if named.is_empty() || !unread.is_empty() {
+        KillsGoOn::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        KillsGoOn::Named(named)
+    };
+    (asked, unread)
+}
+
+impl KillsGoOn {
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        if !host_amd {
+            return false;
+        }
+        match self {
+            KillsGoOn::ByHost | KillsGoOn::All => AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
+            KillsGoOn::None => false,
+            KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, host_amd: bool) -> Option<String> {
+        if !host_amd {
+            return None;
+        }
+        match self {
+            KillsGoOn::ByHost | KillsGoOn::All => {
+                let but: Vec<String> = AMD_UNSAFE_KILLS_GO_ON.iter().map(|h| format!("{h:016x}")).collect();
+                Some(format!("all-but:{}", but.join(",")))
+            }
+            KillsGoOn::None => None,
+            KillsGoOn::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn kills_go_on_read() -> &'static (KillsGoOn, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+fn kills_go_on() -> &'static KillsGoOn {
+    &kills_go_on_read().0
+}
+
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+pub fn kills_go_on_key() -> Option<String> {
+    if !lower::host_is_amd() || no_live_quads_key().is_none() {
+        return None;
+    }
+    kills_go_on().key(true)
+}
+
+pub fn kills_go_on_elsewhere() -> Option<String> {
+    if lower::host_is_amd() {
+        return None;
+    }
+    match kills_go_on() {
+        KillsGoOn::ByHost | KillsGoOn::None => None,
+        other => other.key(true),
+    }
 }
 
 /// [`translate`] with killed pixel lanes leaving immediately at the kill (`without_live_quads`),
@@ -1275,10 +1417,7 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
 }
 
-/// [`translate`] of the program built. A pixel program whose killed lanes go on with their
-/// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
+/// [`translate`] of the program built.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -1286,9 +1425,18 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h));
+    let learned = *no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h);
+    let takes = no_live_quads().takes(lower::host_is_amd(), lower::host_is_rdna2(), h) || learned;
     if takes && !structure::live_quad_sources(p).is_empty() {
+        if !learned && kills_go_on().takes(lower::host_is_amd(), h) {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -3696,15 +3844,18 @@ mod no_live_quads_tests {
             let parsed = parse_no_live_quads(val);
             assert_eq!(parsed, NoLiveQuads::ByHost, "{val:?}");
             for h in DEFAULT_NO_LIVE_QUADS {
-                assert!(parsed.takes(true, h), "AMD must take default hash {h:016x}");
-                assert!(!parsed.takes(false, h), "NVIDIA must not take default hash {h:016x}");
+                assert!(parsed.takes(true, false, h), "AMD must take default hash {h:016x}");
+                assert!(parsed.takes(true, true, h), "RDNA2 must take default hash {h:016x}");
+                assert!(!parsed.takes(false, false, h), "NVIDIA must not take default hash {h:016x}");
             }
-            assert!(!parsed.takes(true, 0x1111_2222_3333_4444));
-            assert!(parsed.key(false).is_none());
+            assert!(!parsed.takes(true, false, 0x1111_2222_3333_4444));
+            assert!(parsed.takes(true, true, 0x1111_2222_3333_4444));
+            assert!(parsed.key(false, false).is_none());
             assert_eq!(
-                parsed.key(true).as_deref(),
-                Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a")
+                parsed.key(true, false).as_deref(),
+                Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
             );
+            assert_eq!(parsed.key(true, true).as_deref(), Some("all"));
         }
     }
 
@@ -3713,20 +3864,20 @@ mod no_live_quads_tests {
         for off in ["0", "off", "none", " OFF "] {
             let p = parse_no_live_quads(Some(off));
             assert_eq!(p, NoLiveQuads::None);
-            assert!(!p.takes(true, A) && !p.takes(false, A));
-            assert!(p.key(true).is_none());
+            assert!(!p.takes(true, true, A) && !p.takes(false, false, A));
+            assert!(p.key(true, true).is_none());
         }
         for all in ["1", "on", "all", "ALL"] {
             let p = parse_no_live_quads(Some(all));
             assert_eq!(p, NoLiveQuads::All);
-            assert!(p.takes(true, A) && p.takes(false, 0xdead_beef_cafe_babe));
-            assert_eq!(p.key(false).as_deref(), Some("all"));
+            assert!(p.takes(true, true, A) && p.takes(false, false, 0xdead_beef_cafe_babe));
+            assert_eq!(p.key(false, false).as_deref(), Some("all"));
         }
         let named = parse_no_live_quads(Some(" C10E7D95D8266D2A , 0x43fc2af1f70920f1, c10e7d95d8266d2a,"));
         assert_eq!(named, NoLiveQuads::Named(vec![A, B]));
         for amd in [false, true] {
-            assert!(named.takes(amd, A) && named.takes(amd, B));
-            assert!(!named.takes(amd, A + 1));
+            assert!(named.takes(amd, amd, A) && named.takes(amd, amd, B));
+            assert!(!named.takes(amd, amd, A + 1));
         }
         for bad in ["yes", "c10e7d95", "c10e7d95d8266d2a,xyz", ","] {
             assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");

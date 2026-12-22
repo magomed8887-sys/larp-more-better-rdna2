@@ -22,8 +22,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, Interface};
@@ -39,8 +43,16 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_UI: u32 = 3;
 const RV_ONLY_NOW: u32 = 1;
+const UI_MODE_AUTO: u32 = 0;
+const UI_MODE_NONE: u32 = 1;
+const UI_MODE_BACKBUFFER_UITEXTURE: u32 = 2;
+const UI_MODE_HUDLESS_UITEXTURE: u32 = 3;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+const UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE: u32 = 5;
+const UI_COMPOSITION_DISABLED: u32 = 0;
+const UI_COMPOSITION_ENABLED: u32 = 1;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -133,6 +145,7 @@ struct Api {
     properties: unsafe extern "C" fn(Handle, *mut Properties) -> i32,
     set_interpolated: unsafe extern "C" fn(Handle, u32) -> i32,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
+    set_ui_composition: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
@@ -221,6 +234,116 @@ fn live_multiplier() -> u32 {
 pub(crate) fn ask_live(generated: u32) {
     let mult = if generated == 0 { 0 } else { generated.saturating_add(1).clamp(2, 4) };
     LIVE_ASKED.store(mult, Relaxed);
+    crate::hudless::update_wanted();
+}
+
+/// Whether XeSS-FG strict UI composition (`xefgSwapChainSetUiCompositionState`) is enabled.
+/// Defaults to `true` alongside `xefg_ui_split` (static HUD in `RES_UI` for zero crosshair
+/// ghosting, moving world-space icons blended into `RES_HUDLESS_COLOR` for smooth 60 FPS).
+/// Set `LARP_XESS_UI_COMP=0` to revert to pure AI UI interpolation.
+fn ui_composition_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_XESS_UI_COMP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Configured `xefg_swapchain_ui_mode_t` (default: `UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE` (5)
+/// when UI composition is enabled, or `UI_MODE_AUTO` (0) when disabled).
+/// Optional `LARP_XESS_UI_MODE`: `both` (default), `auto`, `backbuffer_hudless`, `hudless_ui`, `backbuffer_ui`, `none`.
+fn configured_ui_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_XESS_UI_MODE").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("auto") || v == "0" => UI_MODE_AUTO,
+        Some(v) if v.eq_ignore_ascii_case("none") || v == "1" => UI_MODE_NONE,
+        Some(v) if v.eq_ignore_ascii_case("backbuffer_ui") || v == "2" => UI_MODE_BACKBUFFER_UITEXTURE,
+        Some(v) if v.eq_ignore_ascii_case("hudless_ui") || v == "3" => UI_MODE_HUDLESS_UITEXTURE,
+        Some(v) if v.eq_ignore_ascii_case("backbuffer_hudless") || v == "4" => UI_MODE_BACKBUFFER_HUDLESS,
+        Some(v) if v.eq_ignore_ascii_case("both") || v.eq_ignore_ascii_case("backbuffer_hudless_ui") || v == "5" => {
+            UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE
+        }
+        _ => {
+            if ui_composition_enabled() {
+                UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE
+            } else {
+                UI_MODE_AUTO
+            }
+        }
+    })
+}
+
+fn ui_mode_uses_ui_texture(mode: u32) -> bool {
+    matches!(
+        mode,
+        UI_MODE_AUTO | UI_MODE_BACKBUFFER_UITEXTURE | UI_MODE_HUDLESS_UITEXTURE | UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE
+    )
+}
+
+struct UiPool {
+    size: [u32; 2],
+    format: i32,
+    surfaces: Vec<Arc<ID3D12Resource>>,
+}
+
+static UI_POOL: Mutex<Option<UiPool>> = Mutex::new(None);
+const UI_POOL_SLOTS: usize = 4;
+
+/// Returns a free backbuffer-sized, backbuffer-format render target resting in
+/// `D3D12_RESOURCE_STATE_RENDER_TARGET` for downscaling `over` UI planes into `RES_UI`.
+pub(crate) fn ui_surface(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<ID3D12Resource>> {
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let mut slot = UI_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(|p| p.size != size || p.format != format.0) {
+        *slot = Some(UiPool { size, format: format.0, surfaces: Vec::new() });
+    }
+    let pool = slot.as_mut()?;
+    if let Some(free) = pool.surfaces.iter().find(|s| Arc::strong_count(s) == 1) {
+        return Some(Arc::clone(free));
+    }
+    if pool.surfaces.len() >= UI_POOL_SLOTS {
+        return None;
+    }
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let clear = D3D12_CLEAR_VALUE {
+        Format: format,
+        Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 0.0] },
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: live device and valid descriptor for a committed RT texture.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                Some(&clear),
+                &mut res,
+            )
+            .ok()?;
+    }
+    let arc = Arc::new(res?);
+    pool.surfaces.push(Arc::clone(&arc));
+    Some(arc)
 }
 
 /// Requested generated frames per real frame (`1..=3`, or `0` when toggled off live).
@@ -328,6 +451,9 @@ fn load() -> Result<Api, String> {
         properties: f!(fg, c"xefgSwapChainGetProperties"),
         set_interpolated: f!(fg, c"xefgSwapChainSetNumInterpolatedFrames"),
         set_enabled: f!(fg, c"xefgSwapChainSetEnabled"),
+        set_ui_composition: find(fg, c"xefgSwapChainSetUiCompositionState")
+            .ok()
+            .map(|addr| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(Handle, u32) -> i32>(addr) }),
         tag_resource: f!(fg, c"xefgSwapChainD3D12TagFrameResource"),
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
@@ -379,6 +505,7 @@ struct Running {
     contexts: Contexts,
     id: u32,
     flags: u32,
+    ui_mode: u32,
     interpolated: u32,
     max_interpolated: u32,
     enabled: bool,
@@ -572,6 +699,7 @@ fn landed(completed: u64) -> bool {
 struct Made<T> {
     swap_chain: T,
     contexts: Contexts,
+    ui_mode: u32,
     interpolated: u32,
     supported: u32,
 }
@@ -655,6 +783,7 @@ fn make<T>(
         return None;
     }
     let contexts = Contexts { fg: raw, api, xell: Some(xell), drain: Some(Box::new(drain)) };
+    let ui_mode = configured_ui_mode();
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: MADE_FLAGS,
@@ -668,7 +797,7 @@ fn make<T>(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+        ui_mode,
     };
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
@@ -696,7 +825,29 @@ fn make<T>(
         tracing::warn!(code, interpolated, "XeSS frame generation: the multiplier was refused; presenting without it");
         return None;
     }
-    Some(Made { swap_chain, contexts, interpolated, supported: props.max_supported_interpolations })
+    let want_ui_comp = ui_composition_enabled() && ui_mode != UI_MODE_NONE;
+    if let Some(set_ui_comp) = api.set_ui_composition {
+        let state = if want_ui_comp { UI_COMPOSITION_ENABLED } else { UI_COMPOSITION_DISABLED };
+        // SAFETY: live context; Intel XeSS-FG 1.3+ disables UI composition by default,
+        // making `InitParams::ui_mode` a no-op until enabled via `xefgSwapChainSetUiCompositionState`.
+        let ui_code = unsafe { set_ui_comp(contexts.fg, state) };
+        if succeeded(ui_code) {
+            tracing::info!(
+                ui_composition = want_ui_comp,
+                ui_mode,
+                code = ui_code,
+                "XeSS frame generation: UI composition state applied (xefgSwapChainSetUiCompositionState)"
+            );
+        } else {
+            tracing::warn!(
+                ui_composition = want_ui_comp,
+                ui_mode,
+                code = ui_code,
+                "XeSS frame generation: xefgSwapChainSetUiCompositionState failed"
+            );
+        }
+    }
+    Some(Made { swap_chain, contexts, ui_mode, interpolated, supported: props.max_supported_interpolations })
 }
 
 /// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
@@ -750,7 +901,7 @@ pub(crate) fn swap_chain(
         multiplier = actual,
         "XeSS frame generation: its swap chain presents"
     );
-    let Made { swap_chain, contexts, interpolated, supported } = made;
+    let Made { swap_chain, contexts, ui_mode, interpolated, supported } = made;
     install(
         &RUNNING,
         &PRESENTS,
@@ -758,6 +909,7 @@ pub(crate) fn swap_chain(
             contexts,
             id: 0,
             flags: MADE_FLAGS,
+            ui_mode,
             interpolated,
             max_interpolated: supported.max(1),
             enabled: false,
@@ -767,6 +919,7 @@ pub(crate) fn swap_chain(
             meter: Meter::new(),
         },
     );
+    crate::hudless::update_wanted();
     Some(swap_chain)
 }
 
@@ -781,6 +934,11 @@ pub(crate) fn resizing() {
     if let Some(r) = running.as_mut() {
         retire_all_kept(&mut r.kept, crate::host::retire);
     }
+    let old_pool = UI_POOL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(pool) = old_pool {
+        crate::host::retire(pool.surfaces);
+    }
+    crate::xefg_ui_split::clear_pools();
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -807,6 +965,7 @@ pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
+    ui: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     size: [u32; 2],
 ) -> Option<Box<dyn std::any::Any + Send>> {
     let mut running = held();
@@ -878,13 +1037,23 @@ pub(crate) fn tag(
     let fg = r.contexts.fg;
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
+    let ui_tag = ui.filter(|_| ui_mode_uses_ui_texture(r.ui_mode));
     let code = unsafe {
-        in_turn(&mut [
-            &mut || (api.tag_resource)(fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest)),
-            &mut || (api.tag_resource)(fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest)),
-            &mut || (api.tag_resource)(fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state)),
-            &mut || (api.tag_constants)(fg, id, &constants),
-        ])
+        let mut steps: Vec<&mut dyn FnMut() -> i32> = Vec::with_capacity(5);
+        let mut s_depth = || (api.tag_resource)(fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
+        let mut s_mv = || (api.tag_resource)(fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+        let mut s_hudless = || (api.tag_resource)(fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+        let mut s_ui = || match ui_tag {
+            Some((res, state)) => (api.tag_resource)(fg, raw, id, &tag(RES_UI, res, size, state)),
+            None => SUCCESS,
+        };
+        let mut s_const = || (api.tag_constants)(fg, id, &constants);
+        steps.push(&mut s_depth);
+        steps.push(&mut s_mv);
+        steps.push(&mut s_hudless);
+        steps.push(&mut s_ui);
+        steps.push(&mut s_const);
+        in_turn(&mut steps)
     };
     let list_hold: Box<dyn Any + Send> = Box::new(Arc::clone(&input.keep));
     keep_tagged_copy(&mut r.kept, input.keep, crate::host::retire);
@@ -1152,6 +1321,7 @@ mod context_tests {
             properties,
             set_interpolated,
             set_enabled: one_word,
+            set_ui_composition: Some(one_word),
             tag_resource,
             tag_constants,
             set_present_id: one_word,

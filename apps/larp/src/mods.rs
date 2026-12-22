@@ -336,6 +336,15 @@ fn load_mfg() -> bool {
     if !mfg_asked_with(has_proxy || explicit_dll, mode) {
         return explicit_dll && selected_adjacent;
     }
+    if std::env::var("LARP_FRAME_GENERATOR")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("fsr"))
+    {
+        tracing::info!(
+            "MFG Unlocker DLL disabled because FSR frame generation is active (prevents double SwapChain hooks / 0xC0000005)"
+        );
+        return selected_adjacent || adjacent.is_some();
+    }
     if unlocker_yields_to_framewarp(larp_hle::framewarp::wanted(), explicit_dll) {
         tracing::warn!(
             "MFG Unlocker DLL not loaded because Reflex 2 Frame Warp requires the native host-paced presenter"

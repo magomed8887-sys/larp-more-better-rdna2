@@ -72,6 +72,7 @@ pub(crate) fn update_wanted() {
         crate::dlssfg::asked_count(),
         crate::framewarp::wanted(),
         crate::mv_flicker::enabled(),
+        crate::xefg::on() || crate::xefg::presents(),
     );
     WANTED.store(needed, Ordering::Relaxed);
 }
@@ -536,7 +537,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let count = if crate::framewarp::wanted() {
+        let count = if crate::framewarp::wanted() || crate::xefg::presents() {
             6
         } else if crate::slfg::ready() {
             5
@@ -682,11 +683,13 @@ fn hudless_needed(
     asked_count: u32,
     framewarp_wanted: bool,
     mv_flicker_enabled: bool,
+    xefg_active: bool,
 ) -> bool {
     !off && (generated_each != 0
         || ((native_armed || slfg_live) && asked_count != 0)
         || framewarp_wanted
-        || mv_flicker_enabled)
+        || mv_flicker_enabled
+        || xefg_active)
 }
 
 #[inline]
@@ -878,20 +881,22 @@ mod tests {
     #[test]
     fn hudless_needed_enables_capture_for_streamline_first_frame_map_pause_and_respects_off() {
         // Streamline live + FG requested enables HUDLess before generated_each becomes non-zero.
-        assert!(hudless_needed(false, 0, false, true, 1, false, false));
+        assert!(hudless_needed(false, 0, false, true, 1, false, false, false));
         // Streamline live with asked_count == 0 keeps HUDLess off.
-        assert!(!hudless_needed(false, 0, false, true, 0, false, false));
+        assert!(!hudless_needed(false, 0, false, true, 0, false, false, false));
         // Native FG paused on Map Screen (generated_each == 0, native_armed == true, asked_count > 0) keeps HUDLess armed!
-        assert!(hudless_needed(false, 0, true, false, 3, false, false));
-        assert!(!hudless_needed(false, 0, true, false, 0, false, false));
+        assert!(hudless_needed(false, 0, true, false, 3, false, false, false));
+        assert!(!hudless_needed(false, 0, true, false, 0, false, false, false));
         // Streamline live + asked_count > 0 enables HUDLess.
-        assert!(hudless_needed(false, 0, false, true, 2, false, false));
+        assert!(hudless_needed(false, 0, false, true, 2, false, false, false));
         // Frame Warp enables HUDLess even with FG off.
-        assert!(hudless_needed(false, 0, false, false, 0, true, false));
+        assert!(hudless_needed(false, 0, false, false, 0, true, false, false));
         // MV flicker watchdog enables HUDLess even with FG/FrameWarp off.
-        assert!(hudless_needed(false, 0, false, false, 0, false, true));
+        assert!(hudless_needed(false, 0, false, false, 0, false, true, false));
+        // XeSS-FG active enables HUDLess even when native/Streamline FG are off.
+        assert!(hudless_needed(false, 0, false, false, 0, false, false, true));
         // Explicit LARP_FG_HUDLESS=0 override always disables capture.
-        assert!(!hudless_needed(true, 2, true, true, 2, true, true));
+        assert!(!hudless_needed(true, 2, true, true, 2, true, true, true));
     }
 
     #[test]

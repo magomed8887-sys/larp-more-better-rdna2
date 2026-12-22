@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -1216,6 +1218,9 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Decide before lane scalarization so the descriptor index survives on every lane
+        // for RDNA 2 decals/lighting (`nonuniform::for_index`).
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         // On AMD GPUs (`super::lower::heap_first_lane`), in a pixel shader an index without the
         // non-uniform mark is scalarized via WaveReadLaneFirst ahead of clamping so `amdxc64`
         // does not fault past the view heap inside divergent quad code (RDNA 2/3/4).
@@ -1415,6 +1420,7 @@ impl Shader {
                 total_lds_dwords: self.lds_dwords,
             };
             self.m.set_pixel(self.pixel);
+            self.m.set_keep_non_uniform(nonuniform::protect_marks());
             if passes & super::bitcode::opt::LOADS != 0 && super::w4_table_span()
                 && !self.m.lane_pairs
                 && super::by_hash::tune_table::current_tune().and_then(|v| v.load_vec_span) != Some(0)

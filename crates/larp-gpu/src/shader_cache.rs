@@ -284,6 +284,7 @@ pub fn host_profile() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_nvidia_windows()),
             u8::from(larp_shader::emit::host_blackwell()),
             u8::from(larp_shader::emit::host_is_amd()),
+            u8::from(larp_shader::emit::host_is_rdna2()),
             u8::from(larp_shader::emit::host_native_16bit()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
@@ -300,6 +301,12 @@ pub fn host_profile() -> &'static [u8; 32] {
         // Active `LARP_NO_LIVE_QUADS` selection for this host (None on NVIDIA when unset).
         if let Some(value) = larp_shader::emit::no_live_quads_key() {
             hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        // Active `LARP_KILLS_GO_ON` selection for AMD (fixes #3027 foliage outlines).
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }

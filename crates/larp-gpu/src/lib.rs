@@ -87,6 +87,7 @@ pub mod fsr;
 mod fsrfg;
 pub mod xess;
 pub mod xefg;
+mod xefg_ui_split;
 mod mvfg;
 pub mod capture;
 mod card_pool;

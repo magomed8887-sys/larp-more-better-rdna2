@@ -406,6 +406,13 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
+static LOADED_PATH: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+
+/// Path of the loaded FidelityFX DLL for `library`, if loaded.
+pub(crate) fn loaded_path(library: Library) -> Option<&'static str> {
+    LOADED_PATH[library.index()].get().map(String::as_str)
+}
+
 /// Loads a runtime once the host device is made: AMD's from
 /// `LARP_FSR_PATH`, DittoSR's from `LARP_DITTOSR_PATH` (else `dittosr\`
 /// beside `larp.exe`). Ok: the line to print, with the versions offered on
@@ -481,6 +488,7 @@ fn load(library: Library) -> Result<String, String> {
         }
     };
     let _ = API[library.index()].set(api);
+    let _ = LOADED_PATH[library.index()].set(path.clone());
     let names = |kind| {
         let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }

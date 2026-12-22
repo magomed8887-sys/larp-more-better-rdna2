@@ -210,6 +210,34 @@ fn rr_denoiser() -> RrDenoiser {
     *ASKED.get_or_init(|| parse_rr_denoiser(std::env::var("LARP_RR_DENOISER").ok().as_deref()))
 }
 
+/// Zero-cost GI/shadow temporal trail reduction (`LARP_GI_TRAIL_FIX=1`, default on when
+/// `LARP_RT_ULTRA=off`). Patches only temporal hysteresis floats (`GI_SCREEN_HYST`, `GI_HYST1..3`,
+/// `LS_BLEND`) while leaving `GI_BATCH=8`, `GI_ITERS=1`, and all reflection/trace globals stock.
+fn gi_trail_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_GI_TRAIL_FIX")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+unsafe fn apply_gi_trail_fix(base: usize) {
+    unsafe {
+        write(base, GI_SCREEN_HYST, 0.88_f32);
+        write(base, GI_SCREEN_WEIGHT, 3.5_f32);
+        write(base, GI_HYST1, 0.90_f32);
+        write(base, GI_HYST2, 0.85_f32);
+        write(base, GI_HYST3, 0.85_f32);
+        // Keep GI_ITERS (1) and GI_BATCH (8) untouched for 0.00 ms GPU overhead.
+        write(base, LS_BLEND, 0.90_f32);
+        write(base, LS_BASE1, 0.30_f32);
+        write(base, LS_BASE2, 0.80_f32);
+    }
+}
+
 fn q3_probes() -> (i32, i32, f32) {
     static P: OnceLock<(i32, i32, f32)> = OnceLock::new();
     *P.get_or_init(|| match std::env::var("LARP_RT_Q3_PROBES").as_deref().map(str::trim) {
@@ -609,7 +637,7 @@ fn install_tuning(base: usize, guarded: u32, hooks_in: bool) {
     if q2plus || crate::settings::gi_ultra_requested() {
         install_q3(base, hooks_in);
     }
-    if m == 0 && (explicit_set || rr_denoiser() == RrDenoiser::Stock) && !q2plus {
+    if m == 0 && (explicit_set || rr_denoiser() == RrDenoiser::Stock) && !q2plus && !gi_trail_fix_enabled() {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
     }
@@ -624,7 +652,8 @@ fn install_tuning(base: usize, guarded: u32, hooks_in: bool) {
         tracing::info!(
             guarded,
             rr_denoiser = ?rr_denoiser(),
-            "RT Ultra: always-on Q3 guards active; LARP_RR_DENOISER override armed for DLSS Ray Reconstruction"
+            gi_trail_fix = gi_trail_fix_enabled(),
+            "RT Ultra: always-on Q3 guards active; zero-cost GI hysteresis trail fix armed (stock rays/reflections untouched)"
         );
         return;
     }
@@ -890,6 +919,15 @@ pub fn frame() {
                     unsafe { write_q3_row(base, false) };
                 }
                 tracing::info!("RT Ultra: restored stock reflection denoiser while DLSS Ray Reconstruction is not denoising");
+            }
+            if gi_trail_fix_enabled() && STOCK_OK.load(Relaxed) {
+                unsafe { apply_gi_trail_fix(base) };
+                static SAID_GI: AtomicBool = AtomicBool::new(false);
+                if !SAID_GI.swap(true, Relaxed) {
+                    tracing::info!(
+                        "RT GI trail fix: patched temporal hysteresis only (GI_SCREEN_HYST=0.88, GI_HYST=[0.90, 0.85, 0.85], LS=[0.90, 0.30, 0.80]; stock GI_BATCH=8, GI_ITERS=1, reflections untouched; LARP_GI_TRAIL_FIX=0 disables)"
+                    );
+                }
             }
         }
     }

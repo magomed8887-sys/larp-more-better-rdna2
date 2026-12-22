@@ -1068,6 +1068,7 @@ pub(crate) struct Dispatched {
     pub planes: [f32; 2],
     pub fov: f32,
     pub depth_inverted: bool,
+    pub depth_infinite: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
     pub synced_view: Option<View>,
@@ -1094,6 +1095,7 @@ struct Inputs {
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
+    depth_infinite: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
@@ -1520,6 +1522,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
+        depth_infinite: d.depth_infinite,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         synced_view: d.synced_view,
@@ -4271,9 +4274,13 @@ fn present_frame(
         render: feature_render,
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
-            Generator::Fsr | Generator::Ditto => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
-            }
+            Generator::Fsr | Generator::Ditto => crate::fsrfg::flags(
+                inputs.depth_inverted,
+                inputs.depth_infinite,
+                inputs.vectors_jittered,
+                inputs.vectors_at_output,
+                format,
+            ),
         },
     };
     if each > 0 && p.refused == Some(wanted) {
@@ -4378,7 +4385,7 @@ fn present_frame(
     let mut failure: Option<String> = None;
     let mut ngx_eval_error: Option<u32> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = (p.step.as_secs_f32() * 1000.0).clamp(1.0, 100.0);
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let ordinary_hudless = hudless.as_deref().filter(|_| over.is_empty());

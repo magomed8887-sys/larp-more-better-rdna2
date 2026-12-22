@@ -4525,6 +4525,29 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is an AMD RX 6000 (RDNA 2) card.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna2`] recorded an RDNA 2 card.
+pub fn host_is_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the host GPU is an AMD RX 9000 (RDNA 4) card.
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] recorded an RDNA 4 card.
+pub fn host_is_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -4785,9 +4808,17 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_rect_transform`].
     static RECT_TRANSFORM: std::cell::RefCell<Option<(super::rect::RectTransform, super::rect::PsRectInfo)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`]
+/// taken as true everywhere) until export, keeping 2x2 quad partners for derivatives (#3027).
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&KILLS_GO_ON, true, f)
 }
 
 /// Runs `f` with vertex shaders rewritten into zero-GS rectangle-list shaders
@@ -11130,6 +11161,12 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
+            return Ok(t);
+        }
+        if KILLS_GO_ON.get() {
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));

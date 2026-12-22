@@ -35,7 +35,7 @@
 //! axes after them are not read.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -49,6 +49,7 @@ use crate::ffx::{self, Header, OK, Resource};
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
@@ -162,10 +163,17 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    depth_infinite: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
+        (depth_infinite, DEPTH_INFINITE),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
         (hdr(picture), HIGH_DYNAMIC_RANGE),
@@ -280,6 +288,10 @@ pub(crate) struct Context {
     max_render: [u32; 2],
     /// The number of the next frame given to it.
     next: AtomicU64,
+    /// Creation flags passed to `ffxCreateContext`.
+    flags: u32,
+    /// One-time diagnostic log emitted on the first generated frame.
+    diag_logged: AtomicBool,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
@@ -410,7 +422,17 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        Ok(Context {
+            library,
+            handle,
+            size,
+            max_render: render,
+            next: AtomicU64::new(0),
+            flags,
+            diag_logged: AtomicBool::new(false),
+            provider,
+            memory,
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -491,6 +513,41 @@ impl Context {
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let (transfer, luminance) = transfer_and_luminance(f.format);
+        if !self.diag_logged.swap(true, Relaxed) {
+            let (color_fmt, depth_fmt, mv_fmt, out_fmt) = unsafe {
+                (
+                    f.picture.GetDesc().Format.0,
+                    f.depth.GetDesc().Format.0,
+                    f.vectors.GetDesc().Format.0,
+                    f.output.GetDesc().Format.0,
+                )
+            };
+            let transfer_name = match transfer {
+                TRANSFER_PQ => "HDR10_PQ",
+                TRANSFER_SCRGB => "scRGB",
+                _ => "sRGB",
+            };
+            tracing::info!(
+                backend = self.library.name(),
+                provider = %self.provider,
+                dll = ffx::loaded_path(self.library).unwrap_or("unknown"),
+                size = format_args!("{}x{}", f.size[0], f.size[1]),
+                render = format_args!("{}x{}", f.render[0], f.render[1]),
+                color_fmt,
+                depth_fmt,
+                mv_fmt,
+                out_fmt,
+                hdr_active = crate::hdr::hdr_active(),
+                hdr_transfer = transfer_name,
+                depth_inverted = (self.flags & DEPTH_INVERTED) != 0,
+                depth_infinite = (self.flags & DEPTH_INFINITE) != 0,
+                mv_jittered = (self.flags & MOTION_VECTORS_JITTERED) != 0,
+                mv_at_output = (self.flags & MOTION_VECTORS_AT_OUTPUT) != 0,
+                hudless = f.hudless.is_some(),
+                mfg_unlocker_loaded = crate::mfg::external_loaded(),
+                "FSR frame generation: active pipeline diagnostics (one-shot)"
+            );
+        }
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),

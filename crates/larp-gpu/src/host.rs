@@ -2886,6 +2886,14 @@ fn create() -> windows::core::Result<Host> {
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
+        let device_id = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map(|d| d.DeviceId);
+        let is_rdna2 = is_amd && device_id.is_some_and(larp_shader::emit::rdna2_device);
+        let is_rdna4 = is_amd && device_id.is_some_and(larp_shader::emit::rdna4_device);
+        larp_shader::emit::set_host_rdna2(is_rdna2);
+        larp_shader::emit::set_host_rdna4(is_rdna4);
         if is_amd {
             if let Some(updated) = amd_default_opt_active(vendor_id, std::env::var("LARP_OPT_ACTIVE").ok().as_deref()) {
                 // SAFETY: called during host device init before shader translation or
@@ -2906,7 +2914,28 @@ fn create() -> windows::core::Result<Host> {
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs = %programs,
+                rdna2 = is_rdna2,
+                rdna4 = is_rdna4,
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_key() {
+            tracing::info!(
+                programs = %programs,
+                "shader translation: of those, every pixel goes on past the kill until export (LARP_KILLS_GO_ON; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_elsewhere() {
+            tracing::warn!(
+                programs = %programs,
+                "LARP_KILLS_GO_ON: not applied: it is for AMD cards only"
+            );
+        }
+        let kgo_unread = larp_shader::emit::kills_go_on_unread();
+        if !kgo_unread.is_empty() {
+            tracing::warn!(
+                ?kgo_unread,
+                "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0)"
             );
         }
         let copy_enhanced_barrier = copy_enhanced_barrier_for_vendor(
@@ -24004,12 +24033,117 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            let mut xefg_hudless = if xefg && over.is_empty() {
+                crate::hudless::presented(texture)
+            } else {
+                None
+            };
+            let shown_desc = xefg.then(|| texture.GetDesc());
+            // Prepare a backbuffer-sized, backbuffer-format premultiplied RGBA `ui_cur` texture
+            // for XeSS-FG (holds the downscaled `over` UI planes, or transparent black on 1-plane
+            // presents so `UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE` always has a valid `RES_UI`).
+            let xefg_ui_rendered = if xefg {
+                crate::xefg::ui_surface(&self.device, [width, height], format).map(|surf| {
+                    let rtv = self.rtv(0, Some(&surf), None);
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for plane in over {
+                        crate::planes::record(self, list, &surf, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
+                    list.ResourceBarrier(&[transition(
+                        &surf,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    surf
+                })
+            } else {
+                None
+            };
+            let mut xefg_ui_hold: Option<Box<dyn std::any::Any + Send>> = None;
+            let log_xefg_hud = |hudless_src: &'static str, split_active: bool, ui_avail: bool| {
+                static LOGGED_XEFG_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_XEFG_HUD.swap(true, Ordering::Relaxed) {
+                    let over_info: Vec<(u32, u32, i32)> = over.iter().map(|p| (p.2, p.3, p.1.0)).collect();
+                    let own_size = shown_desc.map_or((width, height), |d| (d.Width as u32, d.Height));
+                    let shown_fmt = shown_desc.map_or(format, |d| d.Format);
+                    tracing::info!(
+                        whole,
+                        own = ?own_size,
+                        picture = ?(width, height),
+                        shown_fmt = shown_fmt.0,
+                        swap_fmt = format.0,
+                        over = ?over_info,
+                        hudless_src,
+                        ui_split_active = split_active,
+                        ui_plane_available = ui_avail,
+                        "XeSS frame generation: first tagged frame UI/HUDless layout"
+                    );
+                }
+            };
+            let mut tag_xefg_with_split = |list: &ID3D12GraphicsCommandList,
+                                           scene_res: &ID3D12Resource,
+                                           scene_state: D3D12_RESOURCE_STATES,
+                                           allow_split: bool,
+                                           src_label: &'static str| {
+                if allow_split && let Some(ui_cur) = xefg_ui_rendered.as_ref() {
+                    if let Some((hud_out, ui_out)) =
+                        crate::xefg_ui_split::split(&self.device, list, scene_res, ui_cur, [width, height], format)
+                    {
+                        if let Some(inputs) = crate::xefg::tag(
+                            list,
+                            &hud_out,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            Some((&ui_out, D3D12_RESOURCE_STATE_COPY_SOURCE)),
+                            [width, height],
+                        ) {
+                            copy.hold(inputs);
+                            log_xefg_hud(src_label, true, true);
+                        }
+                        xefg_ui_hold = Some(Box::new((hud_out, ui_out)));
+                        return;
+                    }
+                }
+                let ui_ref = xefg_ui_rendered
+                    .as_ref()
+                    .map(|surf| (surf.as_ref(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if let Some(inputs) = crate::xefg::tag(list, scene_res, scene_state, ui_ref, [width, height]) {
+                    copy.hold(inputs);
+                    log_xefg_hud(src_label, false, ui_ref.is_some());
+                }
+            };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
                 if xefg {
-                    if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
-                        copy.hold(inputs);
+                    let matched_hudless = xefg_hudless.take().filter(|h| {
+                        let hd = h.GetDesc();
+                        hd.Width as u32 == width && hd.Height == height
+                    });
+                    let shown_fmt = shown_desc.map_or(format, |d| d.Format);
+                    if let Some(h) = matched_hudless {
+                        list.ResourceBarrier(&[transition(
+                            &h,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        tag_xefg_with_split(list, &h, D3D12_RESOURCE_STATE_COPY_SOURCE, false, "hudless_capture");
+                        list.ResourceBarrier(&[transition(
+                            &h,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        copy.hold(Box::new(h));
+                    } else if !over.is_empty() && shown_fmt == format {
+                        tag_xefg_with_split(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, true, "over_plane_primary");
+                    } else {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        tag_xefg_with_split(
+                            list,
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            !over.is_empty(),
+                            if !over.is_empty() { "over_plane_backbuffer_copy" } else { "fallback_backbuffer_copy" },
+                        );
                     }
                 }
             }
@@ -24018,20 +24152,62 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                    if xefg {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
-                            copy.hold(inputs);
-                        }
-                        if !over.is_empty() {
+                    if xefg && over.is_empty() {
+                        if let Some(h) = xefg_hudless.take() {
+                            let h_fmt = swap_format(h.GetDesc().Format).unwrap_or(format);
+                            list.ResourceBarrier(&[transition(
+                                &h,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            crate::planes::record(self, list, &back, [width, height], format, &h, h_fmt, false);
+                            list.ResourceBarrier(&[transition(
+                                &h,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            tag_xefg_with_split(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, false, "scaled_hudless_capture");
+                            copy.hold(Box::new(h));
                             to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        } else {
+                            crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            tag_xefg_with_split(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, false, "scaled_fallback_shown");
+                        }
+                    } else {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        if xefg {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            tag_xefg_with_split(
+                                list,
+                                &back,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                !over.is_empty(),
+                                "scaled_over_plane_primary",
+                            );
+                            if !over.is_empty() {
+                                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            }
                         }
                     }
                 }
                 for plane in over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+            }
+            drop(tag_xefg_with_split);
+            if let Some(hold) = xefg_ui_hold {
+                copy.hold(hold);
+            }
+            if let Some(surf) = xefg_ui_rendered {
+                list.ResourceBarrier(&[transition(
+                    &surf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                copy.hold(Box::new(surf));
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
