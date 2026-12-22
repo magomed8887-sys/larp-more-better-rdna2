@@ -1,4 +1,4 @@
-# larp-more-better-rdna2
+# larp-more-better-rdna2 (`0.8.1-rdna2+`)
 
 Community fork of [larp-more-better](https://github.com/larp-more-better/larp-more-better) (rebased on **v0.8.1**) focused on **AMD RDNA 2 (RX 6000 series)** stability, shadow quality, RTGI trail removal, and flicker-free **Intel XeSS Frame Generation (2×)** HUD compositing.
 
