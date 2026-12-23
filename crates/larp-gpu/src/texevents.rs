@@ -5172,9 +5172,9 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). No event is skipped as a repeat.
 const VIDEO_POOL_MIN_BUCKET: u64 = 64 << 10;
-const VIDEO_POOL_MAX_BUCKET: u64 = 4 << 20;
-const VIDEO_POOL_MAX_ENTRIES: usize = 32;
-const VIDEO_POOL_MAX_BYTES: u64 = 24 << 20;
+const VIDEO_POOL_MAX_BUCKET: u64 = 8 << 20;
+const VIDEO_POOL_MAX_ENTRIES: usize = 96;
+const VIDEO_POOL_MAX_BYTES: u64 = 128 << 20;
 
 fn parse_bink_pool(raw: Option<&str>) -> bool {
     !matches!(
