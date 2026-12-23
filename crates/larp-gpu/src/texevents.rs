@@ -1583,7 +1583,13 @@ fn upload_then_in<R>(
     };
     drop(g);
     let _making = matches!(want, Want::Arena).then(|| ArenaMaking { queue, made: made_cv });
-    let made = make(want)?;
+    let is_own = matches!(want, Want::Own(_));
+    // Even if our own arena allocation fails, another caller may have installed
+    // an arena while we were outside the lock — recheck space once.
+    let made = make(want);
+    if made.is_none() && is_own {
+        return None;
+    }
     let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1591,7 +1597,7 @@ fn upload_then_in<R>(
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);

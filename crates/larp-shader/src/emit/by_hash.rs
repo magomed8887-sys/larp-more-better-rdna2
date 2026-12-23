@@ -222,6 +222,15 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// On RDNA 2, sharing lane masks between blocks in the irradiance cache
+/// can make ShadeVerify reject too many probes and Shade take much longer
+/// at night (VODKA #4113). Keep just those masks local.
+pub(super) fn local_lane_masks() -> bool {
+    super::host_is_amd()
+        && super::lower::host_is_rdna2()
+        && matches!(current_hash(), 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
+}
+
 /// Keep the original control flow where forwarding increases pressure on sm_120.
 pub(super) fn keep_phi_forwarders() -> bool {
     current_hash() == 0xd85f_296e_a9ad_e00b && super::native_blackwell_wave32()

@@ -416,6 +416,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // Recover from two verified story-mission null-object script faults (+0x3de5030, +0x4aad563).
+    // SAFETY: the system passed non-null ExceptionRecord and ContextRecord above.
+    let fault = unsafe { &*pointers.ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };

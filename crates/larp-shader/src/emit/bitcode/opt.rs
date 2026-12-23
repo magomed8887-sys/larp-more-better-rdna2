@@ -4560,12 +4560,19 @@ impl Module {
         kinds
     }
 
+    fn is_lane_mask(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
+            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     pub(super) fn merge(&mut self, passes: u32, tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
+        let local_lane_masks = crate::emit::by_hash::local_lane_masks();
         #[cfg(test)]
         self.oracle_heap_indices();
         let mut index_kinds = self.heap_index_kinds();
@@ -4636,6 +4643,8 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::default();
+        // Block-local CSE table for RDNA 2 irradiance-cache lane masks (#4113).
+        let mut local_known: HashMap<Key, V> = HashMap::default();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::default();
         let mut facts = Facts::default();
@@ -4686,6 +4695,7 @@ impl Module {
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             let mut lds_region = lds_regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
+            local_known.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 spare_keys.extend(joins.drain().map(|(k, _)| k));
@@ -4782,7 +4792,9 @@ impl Module {
                     None
                 };
                 if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
+                    let keep_local = local_lane_masks && self.is_lane_mask(i);
+                    let table = if keep_local { &mut local_known } else { &mut known };
+                    if let Some(&first) = table.get(&key) {
                         if !kinds_apart(&index_kinds, i, first) {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
@@ -4792,8 +4804,10 @@ impl Module {
                             continue;
                         }
                     } else {
-                        known.insert(key.clone(), V::Inst(i));
-                        added.push(key);
+                        table.insert(key.clone(), V::Inst(i));
+                        if !keep_local {
+                            added.push(key);
+                        }
                     }
                 }
                 // Reads of memory, and wave operations (the same lanes run

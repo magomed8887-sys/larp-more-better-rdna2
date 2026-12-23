@@ -442,6 +442,14 @@ pub fn run(
     drop(original);
     larp_gpu::gut_uma::arm();
     larp_loader::report_crashes();
+    // Story-mission null-object script guard (+0x3de5030, +0x4aad563). On by default; LARP_SCRIPT_GUARD=0 disables.
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
+        tracing::info!("script guard off");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        tracing::info!("script guard on (+0x3de5030, +0x4aad563)");
+    } else {
+        tracing::info!("script guard off: not the title image it knows");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();

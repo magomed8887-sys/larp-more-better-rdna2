@@ -34,6 +34,8 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod script_guard;
+mod script_report;
 mod stacks;
 mod threads;
 mod thunks;
@@ -47,6 +49,7 @@ pub use console_insn::patches_start;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
